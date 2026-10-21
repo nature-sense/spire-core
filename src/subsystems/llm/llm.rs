@@ -26,6 +26,40 @@ use std::time::Duration;
 
 use crate::actors::{Actor, ActorError, ToolInfo};
 
+/// Per-request budget for a single completion (connect + upload + generation).
+///
+/// Remote APIs answer in seconds, but a local model served over the LAN (e.g.
+/// Rapid-MLX running a 27B model) generates at roughly 60–140 ms/token, so a
+/// multi-thousand-token plan legitimately takes minutes and the old 120 s
+/// budget aborted those completions mid-flight. This is a *stall* guard, not a
+/// speed limit: it only fires when the server stops responding altogether.
+pub const LLM_REQUEST_TIMEOUT_SECS: u64 = 900;
+
+/// How many times one completion is sent before a transport failure is final.
+///
+/// The failure this is built for is a LAN server that is not answering *yet* —
+/// typically the Mac Mini still waking from sleep. The first request is refused
+/// at connect, a few hundred milliseconds later the socket answers, and the
+/// retry lands. Four attempts is enough to ride out that window without turning
+/// a genuinely absent server into a minute of silence.
+pub const LLM_RETRY_ATTEMPTS: u32 = 4;
+
+/// Delay before the second attempt, in milliseconds; doubled per attempt.
+///
+/// 250 + 500 + 1000 = 1.75 s of backoff across the three retries. No jitter:
+/// `LlmActor` handles one request at a time, so there is no thundering herd to
+/// spread out — and a deterministic delay is one a test can assert.
+pub const LLM_RETRY_BASE_DELAY_MS: u64 = 250;
+
+/// Budget for the connect phase alone, seconds.
+///
+/// [`LLM_REQUEST_TIMEOUT_SECS`] bounds the whole request, which is right for
+/// generation and wrong for a dead socket: a connect that never completes would
+/// otherwise hold the actor for the full 900 s. A LAN endpoint answers in
+/// milliseconds and a remote one in under a second, so 15 s is generous for the
+/// worst wake-up and still fails fast when nothing is listening.
+pub const LLM_CONNECT_TIMEOUT_SECS: u64 = 15;
+
 /// Model role for a completion request. When the persisted config has
 /// distinct planning/coding models, the caller selects which one to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,10 +188,207 @@ impl LlmActor {
     }
     pub fn new(config: LlmConfig) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(LLM_REQUEST_TIMEOUT_SECS))
+            // The total budget is 900 s so a long local generation is not cut
+            // off; the connect budget is separate and short so a socket that is
+            // not there fails in seconds and the retry below can get on with it.
+            .connect_timeout(Duration::from_secs(LLM_CONNECT_TIMEOUT_SECS))
             .build()
             .expect("Failed to create HTTP client");
         Self { config, client }
+    }
+
+    /// A POST whose body is resent while — and only while — nothing was generated.
+    ///
+    /// Retries the failures a sleeping server produces: connection refused or
+    /// reset, a connect that never completes, and the statuses that mean "not
+    /// ready yet" (408, 425, 429, 5xx). A definitive answer, error or not, is
+    /// returned to the caller unchanged: a 4xx means the server read the request
+    /// and refused it, and re-sending a multi-kilobyte prompt would only ask
+    /// again for the same refusal.
+    ///
+    /// `what` names the request in the log and the final error, so the four call
+    /// shapes stay distinguishable in `llm.log`.
+    async fn post_with_retry(
+        &self,
+        url: &str,
+        body: &Value,
+        what: &str,
+    ) -> Result<reqwest::Response, ActorError> {
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            let sent = self
+                .client
+                .post(url)
+                .header("Authorization", format!("Bearer {}", self.config.api_key))
+                .header("Content-Type", "application/json")
+                .json(body)
+                .send()
+                .await;
+
+            match sent {
+                // A success *or* a definitive error: the caller owns the answer.
+                Ok(response) if !Self::is_retryable_status(response.status()) => {
+                    return Ok(response);
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    // Drain the body so the connection can go back to the pool.
+                    // The answer is not what we are retrying for.
+                    let _ = response.bytes().await;
+                    if attempt >= LLM_RETRY_ATTEMPTS {
+                        return Err(ActorError::Internal(format!(
+                            "{what} failed: HTTP {status} after {attempt} attempts"
+                        )));
+                    }
+                    let delay = Self::retry_delay_ms(attempt);
+                    tracing::warn!(
+                        "[LLM] {} got HTTP {} (attempt {}/{}), retrying in {} ms",
+                        what,
+                        status,
+                        attempt,
+                        LLM_RETRY_ATTEMPTS,
+                        delay
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Err(error) if Self::is_retryable_error(&error) => {
+                    if attempt >= LLM_RETRY_ATTEMPTS {
+                        return Err(ActorError::Internal(format!(
+                            "{what} failed: {error} after {attempt} attempts"
+                        )));
+                    }
+                    let delay = Self::retry_delay_ms(attempt);
+                    tracing::warn!(
+                        "[LLM] {} transport error (attempt {}/{}): {}, retrying in {} ms",
+                        what,
+                        attempt,
+                        LLM_RETRY_ATTEMPTS,
+                        error,
+                        delay
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                // A builder error, or a transport error that retrying cannot fix.
+                Err(error) => {
+                    return Err(ActorError::Internal(format!("{what} failed: {error}")));
+                }
+            }
+        }
+    }
+
+    /// Does this status mean "ask again", as opposed to "here is your answer"?
+    ///
+    /// 429 is a rate limit — the server is up but the request was not served, so
+    /// nothing was generated and asking again is the documented response. 408
+    /// and 425 are timeout/too-early in the same sense. 5xx other than 501 (not
+    /// implemented) are the server saying it could not answer; a server that has
+    /// just woken often answers 502/503 until its backend is up.
+    fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+        matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+    }
+
+    /// Did the request die before the model could have seen it?
+    ///
+    /// `is_connect` is the wake-from-sleep case — refused, reset, or unreachable
+    /// during the handshake. `is_timeout` includes the connect budget above
+    /// (`reqwest` does not make those flags exclusive). `is_request` covers a
+    /// connection dropped mid-upload and a body interrupted before any response.
+    /// In all three no completion was generated, so a resend costs only time.
+    fn is_retryable_error(error: &reqwest::Error) -> bool {
+        error.is_connect() || error.is_timeout() || error.is_request()
+    }
+
+    /// 250, 500, 1000 … — the backoff before the attempt *after* `attempt`.
+    ///
+    /// The shift is clamped because the exponent comes from a loop counter, and
+    /// an unbounded one would overflow before it was ever reached.
+    fn retry_delay_ms(attempt: u32) -> u64 {
+        LLM_RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt.saturating_sub(1).min(10))
+    }
+
+    /// The body one role sends, with the model already resolved.
+    ///
+    /// Split out of `complete` so the sampling knobs can be asserted without a network call
+    /// (`coding_sends_no_repetition_penalties`, below).
+    fn request_body(&self, prompt: &str, role: LlmModelRole, model: &str) -> Value {
+        match role {
+            // Structured JSON planning: json_object envelope + anti-repetition
+            // sampling (see the note in `complete`) + the doubled 8192 budget.
+            LlmModelRole::Planning => serde_json::json!({
+                "model": model,
+                "messages": [
+                    {"role": "user", "content": prompt}
+                ],
+                "max_tokens": 8192,
+                "temperature": 0.2,
+                "frequency_penalty": 0.3,
+                "presence_penalty": 0.3,
+                "response_format": { "type": "json_object" },
+                "stream": false,
+            }),
+            // Coding (source generation/fixes): real implementations need a
+            // LARGER output budget than the 4096 default (a HAL module pair can
+            // be 13 KB+).
+            //
+            // NO repetition penalties here (measured 2026-10-20, Qwen3.8-27B-4bit,
+            // rapid-mlx 0.15.7, one 10,575-token file-rewrite prompt, temp 0.2,
+            // three runs per arm interleaved, arms differing in nothing else):
+            //   no penalties           → 96 lines, longest line 103, byte-identical
+            //                            in all three runs
+            //   frequency/presence 0.3 → collapsed in all three: a 4,050-char line
+            //                            of `using namespace sht_esp_idf_components_
+            //                            sensirion_…` repeated, a 1,479-char line of
+            //                            literal `\n` escapes, and a 1,337-char line
+            //                            carrying 19 code fences
+            // The literal `\n` is the tell: the model still wanted a newline, could
+            // not emit the newline token, and wrote the two-character escape instead.
+            // A frequency penalty is subtracted in proportion to how often the
+            // token has already occurred, and in code `\n` occurs more than any
+            // other token: by the time a reply is a few thousand tokens old the
+            // newline is the most penalised token in the vocabulary, so the model
+            // cannot end the line and can only keep appending. That is exactly the
+            // shape of the two captured collapses (0 newlines in a 4.4 KB reply;
+            // 20 newlines in a 27.5 KB reply) and why they only ever happened to
+            // long replies. A loop is the symptom these penalties were meant to
+            // cure; in code they are what makes it unescapable. The Planning arm
+            // keeps them — its loop was reproduced at temperature 0 on JSON, where
+            // there is no `\n`-saturated token distribution to distort.
+            LlmModelRole::Coding => serde_json::json!({
+                "model": model,
+                "messages": [
+                    {"role": "user", "content": prompt}
+                ],
+                "max_tokens": self.config.coding_max_tokens,
+                "temperature": 0.2,
+                "stream": false,
+            }),
+            // Free-form conversation (AppSpec brainstorm turns + summary/spec
+            // drafting): prose/markdown. NO `response_format` — DeepSeek rejects
+            // json_object mode whenever the prompt doesn't ask for JSON (HTTP
+            // 400 "Prompt must contain the word 'json'..."). Config temperature
+            // keeps ideation lively; the 8192 budget stops long design replies
+            // from truncating.
+            LlmModelRole::Freeform => serde_json::json!({
+                "model": model,
+                "messages": [
+                    {"role": "user", "content": prompt}
+                ],
+                "max_tokens": 8192,
+                "temperature": self.config.temperature,
+                "stream": false,
+            }),
+            LlmModelRole::Default => serde_json::json!({
+                "model": model,
+                "messages": [
+                    {"role": "user", "content": prompt}
+                ],
+                "max_tokens": self.config.max_tokens,
+                "temperature": self.config.temperature,
+                "stream": false,
+            }),
+        }
     }
 
     /// Send a completion request to the LLM API.
@@ -199,12 +430,21 @@ impl LlmActor {
             _ => self.config.model.clone(),
         };
 
+        // Log the budget the body actually carries. A Coding request sends `coding_max_tokens`, so
+        // printing `max_tokens` here reported a smaller number than the model was given, and a
+        // truncated coding reply looked like it had room to spare.
+        let budget = match role {
+            LlmModelRole::Coding => self.config.coding_max_tokens,
+            LlmModelRole::Planning | LlmModelRole::Freeform => 8192,
+            LlmModelRole::Default => self.config.max_tokens,
+        };
+
         tracing::info!(
             "[LLM] Complete: role={:?}, model={}, prompt_len={}, max_tokens={}",
             role,
             model,
             prompt.len(),
-            self.config.max_tokens
+            budget
         );
 
         // PLANNING REQUESTS: JSON-Object mode + anti-repetition sampling.
@@ -223,71 +463,15 @@ impl LlmActor {
         // penalties (verified accepted by the API), and a 2× planning budget so
         // a resolved (non-looping) answer never truncates. The envelope stays
         // fixed (json_object) — the shape guarantee is preserved.
-        let body = match role {
-            // Structured JSON planning: json_object envelope + anti-repetition
-            // sampling (see the note above) + the doubled 8192 budget.
-            LlmModelRole::Planning => serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": 8192,
-                "temperature": 0.2,
-                "frequency_penalty": 0.3,
-                "presence_penalty": 0.3,
-                "response_format": { "type": "json_object" },
-                "stream": false,
-            }),
-            // Coding (source generation/fixes): real implementations need a
-            // LARGER output budget than the 4096 default (a HAL module pair can
-            // be 13 KB+), plus the same anti-repetition sampling so the model
-            // never degenerates into a loop that burns the whole budget.
-            LlmModelRole::Coding => serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": self.config.coding_max_tokens,
-                "temperature": 0.2,
-                "frequency_penalty": 0.3,
-                "presence_penalty": 0.3,
-                "stream": false,
-            }),
-            // Free-form conversation (AppSpec brainstorm turns + summary/spec
-            // drafting): prose/markdown. NO `response_format` — DeepSeek rejects
-            // json_object mode whenever the prompt doesn't ask for JSON (HTTP
-            // 400 "Prompt must contain the word 'json'..."). Config temperature
-            // keeps ideation lively; the 8192 budget stops long design replies
-            // from truncating.
-            LlmModelRole::Freeform => serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": 8192,
-                "temperature": self.config.temperature,
-                "stream": false,
-            }),
-            LlmModelRole::Default => serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": self.config.max_tokens,
-                "temperature": self.config.temperature,
-                "stream": false,
-            }),
-        };
+        let body = self.request_body(prompt, role, &model);
 
+        // Time the round trip. A coding prompt here is ~46 k chars and can sit
+        // in prefill for a minute; without a duration in the log a slow request
+        // and a wedged one are indistinguishable from the outside.
+        let started = std::time::Instant::now();
         let response = self
-            .client
-            .post(&self.config.api_url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ActorError::Internal(format!("LLM request failed: {}", e)))?;
+            .post_with_retry(&self.config.api_url, &body, "LLM request")
+            .await?;
 
         let status = response.status();
         tracing::info!("[LLM] Response status: {}", status);
@@ -332,14 +516,34 @@ impl LlmActor {
 
         // Guard: reject empty content responses (DeepSeek sometimes returns "")
         if content.is_empty() {
-            tracing::error!("[LLM] Empty content response received");
+            // The duration belongs in this line above all: an empty reply after
+            // 60 s of prefill is a different fault from an empty reply in 200 ms.
+            tracing::error!(
+                "[LLM] Empty content response received (role={:?}, prompt_len={}, finish_reason={}, {:.1}s)",
+                role,
+                prompt.len(),
+                finish_reason,
+                started.elapsed().as_secs_f64()
+            );
             return Err(ActorError::Internal(
                 "LLM returned empty response. This may indicate an API key issue or rate limiting."
                     .to_string(),
             ));
         }
 
-        tracing::info!("[LLM] Complete response: {} chars", content.len());
+        // One line an operator can follow: what came back, how long it took, and
+        // what the server says it billed. `usage` is the server's own count —
+        // a backend that omits it logs 0 rather than a guess.
+        let usage = &json["usage"];
+        tracing::info!(
+            "[LLM] Complete response: {} chars (role={:?}, prompt_tokens={}, completion_tokens={}, finish_reason={}, {:.1}s)",
+            content.len(),
+            role,
+            usage["prompt_tokens"].as_u64().unwrap_or(0),
+            usage["completion_tokens"].as_u64().unwrap_or(0),
+            finish_reason,
+            started.elapsed().as_secs_f64()
+        );
         Ok(content)
     }
 
@@ -426,14 +630,8 @@ impl LlmActor {
         });
 
         let response = self
-            .client
-            .post(&self.config.api_url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ActorError::Internal(format!("LLM request failed: {}", e)))?;
+            .post_with_retry(&self.config.api_url, &body, "LLM completion request")
+            .await?;
 
         let status = response.status();
         tracing::info!("[LLM] Response status: {}", status);
@@ -615,15 +813,13 @@ impl LlmActor {
             serde_json::to_string(&body).unwrap_or_default().len()
         );
 
+        // Timed like `complete()`: the chat path holds the same ~50 KB prompt
+        // and the same minute-long prefill, and without this the log shows a
+        // request body and then silence.
+        let started = std::time::Instant::now();
         let response = self
-            .client
-            .post(&api_url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ActorError::Internal(format!("LLM request failed: {}", e)))?;
+            .post_with_retry(&api_url, &body, "LLM chat request")
+            .await?;
 
         let status = response.status();
         let json: Value = response
@@ -637,12 +833,29 @@ impl LlmActor {
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
                 .unwrap_or("unknown");
-            tracing::error!("LLM API error ({}): {}", status, err_msg);
+            tracing::error!(
+                "LLM API error ({}): {} after {:.1}s",
+                status,
+                err_msg,
+                started.elapsed().as_secs_f64()
+            );
             return Err(ActorError::Internal(format!(
                 "LLM API error ({}): {}",
                 status, err_msg
             )));
         }
+
+        // One line per exchange, before the tool-call branches below split into
+        // three return paths — so every shape of answer is timed and counted.
+        let usage = &json["usage"];
+        tracing::info!(
+            "[LLM] CompleteWithTools response: status={}, prompt_tokens={}, completion_tokens={}, finish_reason={}, {:.1}s",
+            status,
+            usage["prompt_tokens"].as_u64().unwrap_or(0),
+            usage["completion_tokens"].as_u64().unwrap_or(0),
+            json["choices"][0]["finish_reason"].as_str().unwrap_or(""),
+            started.elapsed().as_secs_f64()
+        );
 
         // ── Step 1: Check for native JSON tool_calls ──
         if let Some(tool_calls) = json["choices"][0]["message"]["tool_calls"].as_array() {
@@ -843,14 +1056,8 @@ impl LlmActor {
         });
 
         let response = self
-            .client
-            .post(&self.config.api_url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ActorError::Internal(format!("LLM stream request failed: {}", e)))?;
+            .post_with_retry(&self.config.api_url, &body, "LLM stream request")
+            .await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -953,6 +1160,39 @@ impl Actor for LlmActor {
 mod tests {
     use super::*;
 
+    /// The statuses a waking server produces are retried; a definitive answer
+    /// is not. The 4xx arm is the one that matters: a refused prompt must not
+    /// be sent again, or a user pays for it twice.
+    #[test]
+    fn only_not_ready_statuses_are_retried() {
+        for retryable in [408, 425, 429, 500, 502, 503, 504] {
+            let status = reqwest::StatusCode::from_u16(retryable).unwrap();
+            assert!(
+                LlmActor::is_retryable_status(status),
+                "{retryable} means the request produced nothing and should be retried"
+            );
+        }
+
+        for final_answer in [200, 201, 400, 401, 402, 403, 404, 422, 501] {
+            let status = reqwest::StatusCode::from_u16(final_answer).unwrap();
+            assert!(
+                !LlmActor::is_retryable_status(status),
+                "{final_answer} is the server's answer; resending cannot change it"
+            );
+        }
+    }
+
+    /// The backoff the retry actually sleeps: 250, 500, 1000 — the values a
+    /// wake-from-sleep window is sized against.
+    #[test]
+    fn backoff_doubles_per_attempt() {
+        assert_eq!(LlmActor::retry_delay_ms(1), 250);
+        assert_eq!(LlmActor::retry_delay_ms(2), 500);
+        assert_eq!(LlmActor::retry_delay_ms(3), 1000);
+        // Clamped rather than overflowing if the attempt count ever grows.
+        assert_eq!(LlmActor::retry_delay_ms(u32::MAX), 250 * 1024);
+    }
+
     #[test]
     fn test_parse_xml_tool_calls_simple() {
         let content = r#"I'll look up the weather for you.
@@ -1021,5 +1261,46 @@ mod tests {
         assert_eq!(args["path"], "/src");
         assert_eq!(args["regex"], "fn main");
         assert_eq!(args["file_pattern"], "*.rs");
+    }
+
+    /// The Coding arm must not carry repetition penalties.
+    ///
+    /// A frequency penalty is subtracted in proportion to how often a token has already occurred,
+    /// and in code `\n` occurs more than any other token — so a few thousand tokens into a rewrite
+    /// the newline becomes the most penalised token in the vocabulary and the model cannot end the
+    /// line (see the measurement in `request_body`). Without this assertion the next "sampling
+    /// tidy-up" puts them back and the collapse returns dressed as a model bug.
+    #[test]
+    fn coding_sends_no_repetition_penalties() {
+        let actor = LlmActor::new(LlmConfig::default());
+        let body = actor.request_body("rewrite this file", LlmModelRole::Coding, "coding-model");
+
+        assert!(
+            body.get("frequency_penalty").is_none(),
+            "coding body must not carry a frequency penalty: {body}"
+        );
+        assert!(
+            body.get("presence_penalty").is_none(),
+            "coding body must not carry a presence penalty: {body}"
+        );
+
+        // The knobs that *are* deliberate, so this test fails if the arm is gutted instead.
+        assert_eq!(body["temperature"], 0.2);
+        assert_eq!(body["model"], "coding-model");
+        assert_eq!(body["max_tokens"], LlmConfig::default().coding_max_tokens);
+    }
+
+    /// Planning keeps both penalties: its loop was reproduced at temperature 0 on JSON output,
+    /// where there is no `\n`-saturated token distribution for a frequency penalty to distort.
+    /// (A guard against "remove the penalties everywhere" as the fix for the coding collapse.)
+    #[test]
+    fn planning_still_sends_repetition_penalties() {
+        let actor = LlmActor::new(LlmConfig::default());
+        let body = actor.request_body("plan this", LlmModelRole::Planning, "planning-model");
+
+        assert_eq!(body["frequency_penalty"], 0.3);
+        assert_eq!(body["presence_penalty"], 0.3);
+        assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(body["model"], "planning-model");
     }
 }
