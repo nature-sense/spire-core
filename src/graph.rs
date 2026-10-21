@@ -26,7 +26,7 @@ use selene_db_graph::write_txn::WriteTxn;
 use selene_db_graph::CORE_PROVIDER_TAG;
 use selene_db_persist::{
     find_latest_snapshot, snapshot_path, Manifest, SectionCompression, SnapshotConfig,
-    SnapshotFinalizeOutcome, DEFAULT_WAL_FILE_NAME, WalConfig,
+    SnapshotFinalizeOutcome, WalConfig, DEFAULT_WAL_FILE_NAME,
 };
 
 /// Type for SeleneDB write transactions.
@@ -732,7 +732,10 @@ impl GraphDb {
             id, now
         );
         self.execute_gql_write(&insert)?;
-        let delete = format!("MATCH (n:SpireNode) WHERE n.uuid = '{}' DETACH DELETE n", id);
+        let delete = format!(
+            "MATCH (n:SpireNode) WHERE n.uuid = '{}' DETACH DELETE n",
+            id
+        );
         self.execute_gql_write(&delete)?;
         Ok(())
     }
@@ -751,8 +754,9 @@ impl GraphDb {
         // as backup until the new snapshot + MANIFEST are durable.
         let path = GraphDb::snapshot_path(dir, seq);
         if path.exists() {
-            std::fs::remove_file(&path)
-                .map_err(|e| anyhow::anyhow!("Failed to remove stale snapshot {}: {e}", path.display()))?;
+            std::fs::remove_file(&path).map_err(|e| {
+                anyhow::anyhow!("Failed to remove stale snapshot {}: {e}", path.display())
+            })?;
         }
         self.checkpoint(dir, true)?;
         // The authoritative snapshot + MANIFEST are now durable; the remaining
@@ -762,7 +766,9 @@ impl GraphDb {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if name.starts_with("snapshot.") && name.ends_with(".snap") {
-                    let seq_str = name.trim_start_matches("snapshot.").trim_end_matches(".snap");
+                    let seq_str = name
+                        .trim_start_matches("snapshot.")
+                        .trim_end_matches(".snap");
                     if let Ok(n) = seq_str.parse::<u64>() {
                         if n != seq {
                             let _ = std::fs::remove_file(entry.path());
@@ -1198,7 +1204,8 @@ mod tests {
 
         // Run 1: WAL-backed graph, commit, checkpoint (snapshot + MANIFEST).
         {
-            let db = GraphDb::new_with_wal(dir.join("wal.log")).expect("Failed to create WAL graph");
+            let db =
+                GraphDb::new_with_wal(dir.join("wal.log")).expect("Failed to create WAL graph");
             db.create_node(
                 vec!["Ckpt".to_string()],
                 vec![("name".to_string(), Value::String(to_db_string("one")))],
@@ -1236,4 +1243,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

@@ -41,8 +41,8 @@ async fn main() {
     }
     // The domain the manifest targets (`pipeline.corpus`), which is not the directory name: the QA
     // `ListSources` below has to ask for the domain the ingest actually wrote.
-    let domain = rag_ingest::resolve_domain_for_manifest(&manifest)
-        .unwrap_or_else(|_| corpus.clone());
+    let domain =
+        rag_ingest::resolve_domain_for_manifest(&manifest).unwrap_or_else(|_| corpus.clone());
 
     let (tx, rx) = mpsc::channel(64);
     let _join = MemoryGraphActor::new().spawn(rx);
