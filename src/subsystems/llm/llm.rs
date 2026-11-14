@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::actors::{Actor, ActorError, ToolInfo};
@@ -60,21 +61,35 @@ pub const LLM_RETRY_BASE_DELAY_MS: u64 = 250;
 /// worst wake-up and still fails fast when nothing is listening.
 pub const LLM_CONNECT_TIMEOUT_SECS: u64 = 15;
 
-/// Model role for a completion request. When the persisted config has
-/// distinct planning/coding models, the caller selects which one to use.
+/// How many of the most recent outgoing prompts are kept on disk.
+///
+/// A full coding prompt is ~46 k chars, so an archive that grew without bound
+/// would fill the disk; the window keeps the recent past — the request that
+/// just misbehaved — while staying small enough to ignore.
+const KEPT_PROMPTS: usize = 40;
+
+/// Which configuration a completion request uses.
+///
+/// A role is a *pointer*, not a set of model names: the store assigns each role
+/// to one named profile (a model + endpoint + key + settings) and
+/// [`LlmRoleConfigs`] is what that resolves to. Two roles may point at the same
+/// profile, and one role's profile may be swapped for another without touching
+/// the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmModelRole {
-    /// Generic/default — uses `config.model`.
+    /// Generic/default — the agent loop, tool calls, chat and streaming. Uses
+    /// the profile the store assigns to `base`.
     Default,
-    /// Planning activities (project creation plans, task decomposition) —
-    /// uses `config.planning_model` when set.
+    /// Planning activities (project creation plans, task decomposition) — the
+    /// profile the store assigns to `planning`.
     Planning,
-    /// Coding activities (source generation, fixes) — uses
-    /// `config.coding_model` when set.
+    /// Coding activities (source generation, fixes) — the profile the store
+    /// assigns to `coding`.
     Coding,
     /// Free-form conversational design (AppSpec brainstorm turns, summary and
-    /// spec.md drafting) — prose/markdown, NOT structured JSON. Uses
-    /// `config.planning_model` when set (the same non-reasoning model).
+    /// spec.md drafting) — prose/markdown, NOT structured JSON. Follows
+    /// `planning`: both are long, low-temperature generation, and a user who
+    /// picks a local model for one means it for the other.
     Freeform,
 }
 
@@ -86,6 +101,14 @@ pub enum LlmMessage {
         prompt: String,
         reply_to: tokio::sync::oneshot::Sender<Result<String, ActorError>>,
         role: LlmModelRole,
+    },
+    /// Complete a prompt and also return the server's token `usage`. The code-fix paths
+    /// use this so a report can record real counts; callers that only need text keep
+    /// using `Complete`.
+    CompleteWithUsage {
+        prompt: String,
+        role: LlmModelRole,
+        reply_to: tokio::sync::oneshot::Sender<Result<LlmCompletion, ActorError>>,
     },
     /// Complete a prompt (single-shot, non-streaming) without a role.
     /// Kept for callers that only need the default model.
@@ -110,33 +133,100 @@ pub enum LlmMessage {
         reply_to:
             tokio::sync::oneshot::Sender<Result<tokio::sync::mpsc::Receiver<String>, ActorError>>,
     },
-    /// Update the LLM configuration at runtime (e.g. API key, model, URL).
+    /// Replace the configuration each role uses at runtime.
+    ///
+    /// One message carries all three entries because they are resolved together
+    /// (a profile is saved, a role is re-pointed) and a half-applied swap would
+    /// leave two roles on one store state and one on another.
     UpdateConfig {
-        config: LlmConfig,
+        configs: LlmRoleConfigs,
         reply_to: tokio::sync::oneshot::Sender<Result<(), ActorError>>,
     },
 }
 
-/// Configuration for the LLM API client.
+/// The server's own token accounting for one completion, as reported by the provider's
+/// `usage` object. A backend that omits `usage` yields zeros.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlmUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+impl LlmUsage {
+    pub fn total(&self) -> u64 {
+        self.prompt_tokens + self.completion_tokens
+    }
+}
+
+/// A completion and its usage, carried together so a caller can record what a request
+/// actually cost rather than estimate it.
 #[derive(Debug, Clone)]
+pub struct LlmCompletion {
+    pub text: String,
+    pub usage: LlmUsage,
+}
+
+/// Configuration for **one model connection**: the endpoint, the key, the model
+/// and the settings that travel with them.
+///
+/// A named profile in `llm-profiles.json` *is* one of these (see
+/// `crate::config`): the same model can appear in several profiles with
+/// different budgets or sampling settings — a roomy planning entry and a tighter
+/// coding one — and the store's `assignment` names the profile each role uses.
+/// Nothing here is role-specific: what a request carries beyond these fields is
+/// what the *role* means (the JSON envelope, the anti-repetition guard).
+///
+/// Serializes cleanly because the profile store persists it as-is.
+/// `#[serde(default)]` means a hand-edited profile that omits a field falls back
+/// to that field's default instead of failing to parse — the same forgiving rule
+/// the flat config store has always used.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LlmConfig {
     pub api_url: String,
     pub api_key: String,
     pub model: String,
+    /// Output token ceiling for every request this entry serves.
+    ///
+    /// Per entry so it can be set per purpose: a fill/creation plan needs more
+    /// room than a chat turn, and a local server caps output near 10,000 tokens,
+    /// so a planning profile sits at the cap while the base profile stays lower.
     pub max_tokens: u32,
-    /// Output token budget for the CODING role (source generation/fixes). Real
-    /// HAL module pairs routinely exceed the 4096 `max_tokens` default, so
-    /// coding gets its own larger budget — default 8192, deepseek-chat's output
-    /// ceiling. Tunable via `deepseek.coding_max_tokens`.
-    pub coding_max_tokens: u32,
     pub temperature: f32,
+    /// When true, every request carries `chat_template_kwargs: {"enable_thinking": false}` **and**
+    /// `reasoning_effort: "none"`, so a thinking-capable model (Qwen3-family — the local
+    /// `mlx-community/Qwen3.8-27B-4bit` on Rapid-MLX, `qwen3:8b` on Ollama) answers directly
+    /// instead of spending the whole output budget on a reasoning trace. The two fields exist
+    /// because the backends differ: Rapid-MLX honours `chat_template_kwargs` and ignores
+    /// `reasoning_effort`, while Ollama's OpenAI-compatible endpoint does the reverse. Sending
+    /// both means whichever server is behind `api_url` gets told to stop thinking.
+    ///
+    /// This is not cosmetics. Measured live 2026-11-07 against Rapid-MLX on the 27B: with thinking
+    /// on, the model emits its reasoning *into `content`* (not `reasoning_content`), so a structured
+    /// plan prompt burns every available token on "We need to respond to user: …" and ends at
+    /// `finish_reason=length` with no JSON. With `enable_thinking: false` the same prompt returns
+    /// the JSON object and `finish_reason=stop` in a few dozen tokens. A server that does not know
+    /// the field ignores it, so this is safe to leave on for a local Qwen3 and off for a provider
+    /// such as DeepSeek. Tunable via `deepseek.disable_thinking`.
+    pub disable_thinking: bool,
+    /// When true, the Planning body omits `frequency_penalty`/`presence_penalty`.
+    ///
+    /// Measured live 2026-11-07 on the local 27B (`mlx-community/Qwen3.8-27B-4bit`, Rapid-MLX),
+    /// same 1.7 k-char fill prompt, temperature 0.2, thinking off, differing only in sampling:
+    ///   penalties 0.3 → three files of real code, then the same
+    ///                   `class AirQuality : public Actor<AirQuality> {` line repeated to
+    ///                   `finish_reason=length` at 544 tokens; JSON unparseable
+    ///   no penalties  → `finish_reason=stop`, 1,579 tokens, valid JSON, all 7 files written with
+    ///                   real code and the promised `// TODO`s
+    /// The Qwen3 family's own guidance is to leave repetition penalties off — in a JSON string
+    /// (quotes, braces, `\n` escapes) they penalise the most frequent tokens first, which is the
+    /// shape of the collapse. DeepSeek's planning loop was cured by the temperature bump and the
+    /// doubled budget (see `request_body`), so this stays off by default and is turned ON for a
+    /// local Qwen3 profile.
+    pub disable_repetition_penalties: bool,
     /// When true, use the DeepSeek beta API endpoint and set `strict: true`
     /// on each tool definition to enforce schema adherence.
     pub strict_mode: bool,
-    /// Model used for planning activities (project creation plans, task decomposition).
-    pub planning_model: String,
-    /// Model used for coding activities (source generation, fixes).
-    pub coding_model: String,
 }
 
 impl Default for LlmConfig {
@@ -154,24 +244,58 @@ impl Default for LlmConfig {
             model: "deepseek-chat".to_string(),
             api_key: String::new(),
             max_tokens: 4096,
-            coding_max_tokens: 8192,
             temperature: 0.7,
+            // Off by default so a provider that does not accept the field (DeepSeek) is untouched;
+            // a local Qwen3 turns it on in its profile.
+            disable_thinking: false,
+            // Off by default: the penalties are the DeepSeek-era guard, and a local Qwen3 turns them
+            // off (see the field's note) because they are what made it loop.
+            disable_repetition_penalties: false,
             strict_mode: false,
-            // Non-reasoning default: structured-JSON planning (our step arrays)
-            // must come back in `content`. `deepseek-v4-pro`/`-flash` reasoning
-            // models spend the budget in `reasoning_content` and return empty
-            // `content` + `finish_reason=length` for these prompts (verified
-            // live 2026-08-17), which is unparseable and fell back to a
-            // misleading "LLM unavailable" template.
-            planning_model: "deepseek-chat".to_string(),
-            coding_model: "deepseek-chat".to_string(),
+        }
+    }
+}
+
+/// The profile each role resolves to, as the running actor holds it.
+///
+/// The store keeps *named* profiles plus the assignment that points at them;
+/// this is the resolved answer — one concrete entry per role — pushed into
+/// [`LlmActor`] at startup and after every change, so a request never re-reads
+/// the disk and never has to know a profile's name.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LlmRoleConfigs {
+    /// Agent loop, tool calls, chat and streaming.
+    pub base: LlmConfig,
+    /// Structured planning — and Freeform, which follows it.
+    pub planning: LlmConfig,
+    /// Source generation and fixes.
+    pub coding: LlmConfig,
+}
+
+impl LlmRoleConfigs {
+    /// Every role on one entry — what "use this profile for everything" means.
+    pub fn all_from(config: LlmConfig) -> Self {
+        Self {
+            base: config.clone(),
+            planning: config.clone(),
+            coding: config,
+        }
+    }
+
+    /// The entry a role's requests use.
+    pub fn for_role(&self, role: LlmModelRole) -> &LlmConfig {
+        match role {
+            LlmModelRole::Default => &self.base,
+            LlmModelRole::Planning | LlmModelRole::Freeform => &self.planning,
+            LlmModelRole::Coding => &self.coding,
         }
     }
 }
 
 /// Actor that manages LLM completions.
 pub struct LlmActor {
-    config: LlmConfig,
+    configs: LlmRoleConfigs,
     client: reqwest::Client,
 }
 
@@ -184,9 +308,20 @@ impl LlmActor {
         prompt: &str,
         role: LlmModelRole,
     ) -> Result<String, crate::actors::ActorError> {
+        self.complete(prompt, role).await.map(|c| c.text)
+    }
+
+    /// Same one-shot completion as [`Self::complete_prompt`], but returns the provider's
+    /// own [`LlmUsage`] alongside the text so a caller can record what the request cost
+    /// rather than estimate it from character counts. Used by the live measurement harness.
+    pub async fn complete_prompt_with_usage(
+        &self,
+        prompt: &str,
+        role: LlmModelRole,
+    ) -> Result<LlmCompletion, crate::actors::ActorError> {
         self.complete(prompt, role).await
     }
-    pub fn new(config: LlmConfig) -> Self {
+    pub fn new(configs: LlmRoleConfigs) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(LLM_REQUEST_TIMEOUT_SECS))
             // The total budget is 900 s so a long local generation is not cut
@@ -195,7 +330,7 @@ impl LlmActor {
             .connect_timeout(Duration::from_secs(LLM_CONNECT_TIMEOUT_SECS))
             .build()
             .expect("Failed to create HTTP client");
-        Self { config, client }
+        Self { configs, client }
     }
 
     /// A POST whose body is resent while — and only while — nothing was generated.
@@ -209,9 +344,13 @@ impl LlmActor {
     ///
     /// `what` names the request in the log and the final error, so the four call
     /// shapes stay distinguishable in `llm.log`.
+    ///
+    /// `api_key` travels with the call rather than being read off the actor: each
+    /// role may point at a profile with its own endpoint and its own key.
     async fn post_with_retry(
         &self,
         url: &str,
+        api_key: &str,
         body: &Value,
         what: &str,
     ) -> Result<reqwest::Response, ActorError> {
@@ -221,7 +360,7 @@ impl LlmActor {
             let sent = self
                 .client
                 .post(url)
-                .header("Authorization", format!("Bearer {}", self.config.api_key))
+                .header("Authorization", format!("Bearer {api_key}"))
                 .header("Content-Type", "application/json")
                 .json(body)
                 .send()
@@ -308,29 +447,43 @@ impl LlmActor {
         LLM_RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt.saturating_sub(1).min(10))
     }
 
-    /// The body one role sends, with the model already resolved.
+    /// The body one role sends, with the model, budget and sampling settings of
+    /// the profile that role is assigned to.
     ///
-    /// Split out of `complete` so the sampling knobs can be asserted without a network call
-    /// (`coding_sends_no_repetition_penalties`, below).
-    fn request_body(&self, prompt: &str, role: LlmModelRole, model: &str) -> Value {
-        match role {
+    /// Split out of `complete` so the sampling knobs can be asserted without a
+    /// network call (`coding_sends_no_repetition_penalties`, below).
+    ///
+    /// Everything that differs *between* profiles — model, output budget,
+    /// temperature — is read from the entry, never from the role: two profiles
+    /// may name the same model with different settings, and the user's choice has
+    /// to be the one that reaches the wire. What stays here is what a role
+    /// *means*: Planning asks for the JSON envelope and carries the
+    /// anti-repetition guard.
+    fn request_body(&self, prompt: &str, role: LlmModelRole) -> Value {
+        let config = self.configs.for_role(role);
+        let mut body = match role {
             // Structured JSON planning: json_object envelope + anti-repetition
-            // sampling (see the note in `complete`) + the doubled 8192 budget.
+            // sampling (see the note in `complete`).
             LlmModelRole::Planning => serde_json::json!({
-                "model": model,
+                "model": config.model,
                 "messages": [
                     {"role": "user", "content": prompt}
                 ],
-                "max_tokens": 8192,
-                "temperature": 0.2,
+                "max_tokens": config.max_tokens,
+                "temperature": config.temperature,
                 "frequency_penalty": 0.3,
                 "presence_penalty": 0.3,
                 "response_format": { "type": "json_object" },
                 "stream": false,
             }),
-            // Coding (source generation/fixes): real implementations need a
-            // LARGER output budget than the 4096 default (a HAL module pair can
-            // be 13 KB+).
+            // Coding (source generation/fixes), Free-form conversation (AppSpec
+            // brainstorm turns + summary/spec drafting) and the Default agent
+            // loop are all plain completions: the entry's model, output budget
+            // and temperature and nothing else.
+            //
+            // NO `response_format` — DeepSeek rejects json_object mode whenever
+            // the prompt doesn't ask for JSON (HTTP 400 "Prompt must contain the
+            // word 'json'..."), which is why only the planning arm carries it.
             //
             // NO repetition penalties here (measured 2026-10-20, Qwen3.8-27B-4bit,
             // rapid-mlx 0.15.7, one 10,575-token file-rewrite prompt, temp 0.2,
@@ -352,100 +505,91 @@ impl LlmActor {
             // shape of the two captured collapses (0 newlines in a 4.4 KB reply;
             // 20 newlines in a 27.5 KB reply) and why they only ever happened to
             // long replies. A loop is the symptom these penalties were meant to
-            // cure; in code they are what makes it unescapable. The Planning arm
-            // keeps them — its loop was reproduced at temperature 0 on JSON, where
-            // there is no `\n`-saturated token distribution to distort.
-            LlmModelRole::Coding => serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": self.config.coding_max_tokens,
-                "temperature": 0.2,
-                "stream": false,
-            }),
-            // Free-form conversation (AppSpec brainstorm turns + summary/spec
-            // drafting): prose/markdown. NO `response_format` — DeepSeek rejects
-            // json_object mode whenever the prompt doesn't ask for JSON (HTTP
-            // 400 "Prompt must contain the word 'json'..."). Config temperature
-            // keeps ideation lively; the 8192 budget stops long design replies
-            // from truncating.
-            LlmModelRole::Freeform => serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": 8192,
-                "temperature": self.config.temperature,
-                "stream": false,
-            }),
-            LlmModelRole::Default => serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": self.config.max_tokens,
-                "temperature": self.config.temperature,
-                "stream": false,
-            }),
+            // cure; in code they are what makes it unescapable.
+            //
+            // The Planning arm's own history read the other way ("reproduced at temperature 0 on JSON,
+            // where there is no newline-saturated distribution to distort"), and that is the reading
+            // this measurement corrects: a plan is *code inside JSON strings*, so a newline is the
+            // two-character escape and quotes and braces repeat — the same kind of token, the same
+            // proportional penalty. Measured 2026-11-07, same 1.7 k-char fill prompt, temp 0.2,
+            // thinking off, nothing else differing:
+            //   penalties 0.3 → three files of real code, then `class AirQuality : public
+            //                   Actor<AirQuality> {` repeated to `finish_reason=length` at 544 tokens,
+            //                   JSON unparseable
+            //   no penalties  → `finish_reason=stop`, 1,579 tokens, valid JSON, all 7 files real code
+            // So Planning carries them as a switch rather than as doctrine:
+            // `disable_repetition_penalties` drops them (a local Qwen3 profile sets it)
+            // and DeepSeek — whose planning loop they were added for — keeps them.
+            LlmModelRole::Coding | LlmModelRole::Freeform | LlmModelRole::Default => {
+                serde_json::json!({
+                    "model": config.model,
+                    "messages": [
+                        {"role": "user", "content": prompt}
+                    ],
+                    "max_tokens": config.max_tokens,
+                    "temperature": config.temperature,
+                    "stream": false,
+                })
+            }
+        };
+        // A thinking-capable model must be told not to reason: its trace lands in `content`, so a
+        // structured plan prompt otherwise spends the whole budget on prose and returns no JSON.
+        // Servers that do not know the field ignore it, which is why the config, not the model name,
+        // decides — see `LlmConfig::disable_thinking`.
+        if config.disable_thinking {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+            // Ollama honours `reasoning_effort` and ignores `chat_template_kwargs`; Rapid-MLX is
+            // the reverse. Sending both lets the switch work on whichever backend `api_url` is.
+            body["reasoning_effort"] = serde_json::json!("none");
         }
+        // The anti-repetition penalties are what make a local Qwen3 loop in JSON
+        // string content (measured; see `LlmConfig::disable_repetition_penalties`). Nothing else
+        // in the body changes when they are dropped.
+        if config.disable_repetition_penalties {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("frequency_penalty");
+                object.remove("presence_penalty");
+            }
+        }
+        body
     }
 
     /// Send a completion request to the LLM API.
-    /// `role` selects the model: Planning → `planning_model`, Coding →
-    /// `coding_model`, Default → `model` (falling back to `model` whenever the
-    /// role-specific field is stale/empty).
-    async fn complete(&self, prompt: &str, role: LlmModelRole) -> Result<String, ActorError> {
-        // Guard: reject requests when no API key is configured
-        if self.config.api_key.is_empty() {
+    ///
+    /// `role` selects which profile's entry the request uses — model, endpoint,
+    /// key, budget and temperature all come from that one entry, so a user who
+    /// points planning at a local server gets the local endpoint, not just the
+    /// local model name on the cloud endpoint.
+    async fn complete(
+        &self,
+        prompt: &str,
+        role: LlmModelRole,
+    ) -> Result<LlmCompletion, ActorError> {
+        let config = self.configs.for_role(role);
+        // Guard: reject requests when the assigned profile has no key
+        if config.api_key.is_empty() {
             return Err(ActorError::Internal(
                 "LLM API key not configured. Please set your DeepSeek API key in settings."
                     .to_string(),
             ));
         }
 
-        // The persisted role-specific model is used whenever non-empty — NO
-        // comparison against the default. (A prior guard compared against
-        // `LlmConfig::default().planning_model`, which evaluated false when the
-        // user had "saved" the default value, silently falling back to
-        // `config.model`. That's why the app kept sending `deepseek-chat` even
-        // though `deepseek.planning_model` was set to `deepseek-v4-pro`.)
-        //
-        // NOTE (verified live 2026-08-17): `deepseek-v4-pro` puts its entire
-        // token budget into `reasoning_content` and returns EMPTY `content`
-        // with `finish_reason=length` for the structured-JSON planning prompt
-        // (4096/4096 tokens were reasoning). It therefore CANNOT produce the
-        // JSON step array. The planning/coding defaults are the non-reasoning
-        // `deepseek-chat`, which returns the JSON in `content`.
-        let model = match role {
-            LlmModelRole::Planning if !self.config.planning_model.is_empty() => {
-                self.config.planning_model.clone()
-            }
-            LlmModelRole::Coding if !self.config.coding_model.is_empty() => {
-                self.config.coding_model.clone()
-            }
-            LlmModelRole::Freeform if !self.config.planning_model.is_empty() => {
-                self.config.planning_model.clone()
-            }
-            _ => self.config.model.clone(),
-        };
-
-        // Log the budget the body actually carries. A Coding request sends `coding_max_tokens`, so
-        // printing `max_tokens` here reported a smaller number than the model was given, and a
-        // truncated coding reply looked like it had room to spare.
-        let budget = match role {
-            LlmModelRole::Coding => self.config.coding_max_tokens,
-            LlmModelRole::Planning | LlmModelRole::Freeform => 8192,
-            LlmModelRole::Default => self.config.max_tokens,
-        };
-
         tracing::info!(
-            "[LLM] Complete: role={:?}, model={}, prompt_len={}, max_tokens={}",
+            "[LLM] Complete: role={:?}, model={}, prompt_len={}, max_tokens={}, url={}",
             role,
-            model,
+            config.model,
             prompt.len(),
-            budget
+            config.max_tokens,
+            config.api_url
         );
+
+        // Keep the prompt itself, not just its length. The line above reports
+        // the size; the text is what shows whether an instruction a reply
+        // ignored — `open each bus at the TODO` — was actually in the payload
+        // that went out.
+        if let Some(path) = keep_prompt(role, prompt) {
+            tracing::info!("[LLM] prompt saved to {}", path.display());
+        }
 
         // PLANNING REQUESTS: JSON-Object mode + anti-repetition sampling.
         //
@@ -458,19 +602,22 @@ impl LlmActor {
         //    token budget — truncated mid-token → invalid JSON → "no usable
         //    steps" (exact body captured in rejected-body.json).
         //
-        // Fix: small nonzero temperature (0.2) jolts the sampler out of a loop
-        // while staying near-deterministic, plus OpenAI-compatible repetition
-        // penalties (verified accepted by the API), and a 2× planning budget so
-        // a resolved (non-looping) answer never truncates. The envelope stays
-        // fixed (json_object) — the shape guarantee is preserved.
-        let body = self.request_body(prompt, role, &model);
+        // Fix: small nonzero temperature (a planning profile is migrated with
+        // 0.2) jolts the sampler out of a loop while staying near-deterministic,
+        // plus OpenAI-compatible repetition penalties (verified accepted by the
+        // API), and a larger output budget so a resolved (non-looping) answer —
+        // which routinely outgrows a 4096-token chat budget — never truncates.
+        // The envelope stays fixed (json_object): the shape guarantee is
+        // preserved. The temperature and the budget are the entry's, so both are
+        // still the user's to set per profile.
+        let body = self.request_body(prompt, role);
 
         // Time the round trip. A coding prompt here is ~46 k chars and can sit
         // in prefill for a minute; without a duration in the log a slow request
         // and a wedged one are indistinguishable from the outside.
         let started = std::time::Instant::now();
         let response = self
-            .post_with_retry(&self.config.api_url, &body, "LLM request")
+            .post_with_retry(&config.api_url, &config.api_key, &body, "LLM request")
             .await?;
 
         let status = response.status();
@@ -534,17 +681,24 @@ impl LlmActor {
         // One line an operator can follow: what came back, how long it took, and
         // what the server says it billed. `usage` is the server's own count —
         // a backend that omits it logs 0 rather than a guess.
-        let usage = &json["usage"];
+        let usage_json = &json["usage"];
+        let usage = LlmUsage {
+            prompt_tokens: usage_json["prompt_tokens"].as_u64().unwrap_or(0),
+            completion_tokens: usage_json["completion_tokens"].as_u64().unwrap_or(0),
+        };
         tracing::info!(
             "[LLM] Complete response: {} chars (role={:?}, prompt_tokens={}, completion_tokens={}, finish_reason={}, {:.1}s)",
             content.len(),
             role,
-            usage["prompt_tokens"].as_u64().unwrap_or(0),
-            usage["completion_tokens"].as_u64().unwrap_or(0),
+            usage.prompt_tokens,
+            usage.completion_tokens,
             finish_reason,
             started.elapsed().as_secs_f64()
         );
-        Ok(content)
+        Ok(LlmCompletion {
+            text: content,
+            usage,
+        })
     }
 
     /// Extract the assistant's textual answer from a chat-completion JSON.
@@ -589,8 +743,11 @@ impl LlmActor {
         &self,
         messages: &[crate::subsystems::chat::chat::ChatMessageData],
     ) -> Result<String, ActorError> {
+        // The agent loop and chat use the base entry: one connection, one key,
+        // one budget for every turn of a conversation.
+        let config = &self.configs.base;
         // Guard: reject requests when no API key is configured
-        if self.config.api_key.is_empty() {
+        if config.api_key.is_empty() {
             return Err(ActorError::Internal(
                 "LLM API key not configured. Please set your DeepSeek API key in settings."
                     .to_string(),
@@ -609,9 +766,9 @@ impl LlmActor {
 
         tracing::info!(
             "[LLM] CompleteWithMessages: model={}, msgs={}, url={}",
-            self.config.model,
+            config.model,
             api_messages.len(),
-            self.config.api_url
+            config.api_url
         );
         if let Some(last) = messages.last() {
             tracing::info!(
@@ -621,16 +778,30 @@ impl LlmActor {
             );
         }
 
-        let body = serde_json::json!({
-            "model": self.config.model,
+        let mut body = serde_json::json!({
+            "model": config.model,
             "messages": api_messages,
-            "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
+            "max_tokens": config.max_tokens,
+            "temperature": config.temperature,
             "stream": false,
         });
+        // The agent loop runs on the same profile as every other base request, so
+        // it obeys the same switch: a thinking-capable model must be told not to
+        // reason here too, or the trace crowds the answer out of `content`.
+        if config.disable_thinking {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+            // Ollama honours `reasoning_effort` and ignores `chat_template_kwargs`; Rapid-MLX is
+            // the reverse. Sending both lets the switch work on whichever backend `api_url` is.
+            body["reasoning_effort"] = serde_json::json!("none");
+        }
 
         let response = self
-            .post_with_retry(&self.config.api_url, &body, "LLM completion request")
+            .post_with_retry(
+                &config.api_url,
+                &config.api_key,
+                &body,
+                "LLM completion request",
+            )
             .await?;
 
         let status = response.status();
@@ -678,8 +849,11 @@ impl LlmActor {
         messages: &[crate::subsystems::chat::chat::ChatMessageData],
         tools: &[ToolInfo],
     ) -> Result<String, ActorError> {
+        // The tool loop is the base role: the profile assigned to `base` owns the
+        // endpoint, the key, the model and the strict-mode switch.
+        let config = &self.configs.base;
         // Guard: reject requests when no API key is configured
-        if self.config.api_key.is_empty() {
+        if config.api_key.is_empty() {
             return Err(ActorError::Internal(
                 "LLM API key not configured. Please set your DeepSeek API key in settings."
                     .to_string(),
@@ -757,7 +931,7 @@ impl LlmActor {
 
                 // When strict mode is enabled, add "strict": true to each tool
                 // definition and use the beta API endpoint.
-                if self.config.strict_mode {
+                if config.strict_mode {
                     if let Some(func) = tool_def.get_mut("function") {
                         if let Some(obj) = func.as_object_mut() {
                             obj.insert("strict".to_string(), serde_json::json!(true));
@@ -771,11 +945,11 @@ impl LlmActor {
 
         tracing::info!(
             "[LLM] CompleteWithTools: model={}, msgs={}, tools={} (unique={}), strict_mode={}",
-            self.config.model,
+            config.model,
             api_messages.len(),
             tools.len(),
             api_tools.len(),
-            self.config.strict_mode,
+            config.strict_mode,
         );
         if let Some(last) = messages.last() {
             tracing::info!(
@@ -786,26 +960,35 @@ impl LlmActor {
         }
 
         // Determine the API URL — use beta endpoint when strict mode is enabled
-        let api_url = if self.config.strict_mode {
+        let api_url = if config.strict_mode {
             // Replace /v1/ with /beta/ in the URL path
-            let beta_url = self.config.api_url.replace("/v1/", "/beta/");
+            let beta_url = config.api_url.replace("/v1/", "/beta/");
             tracing::info!("[LLM] Strict mode: using beta API endpoint {}", beta_url);
             beta_url
         } else {
-            self.config.api_url.clone()
+            config.api_url.clone()
         };
         tracing::info!("[LLM] API URL selected: {}", api_url);
 
         let mut body = serde_json::json!({
-            "model": self.config.model,
+            "model": config.model,
             "messages": api_messages,
-            "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
+            "max_tokens": config.max_tokens,
+            "temperature": config.temperature,
             "stream": false,
         });
 
         if !api_tools.is_empty() {
             body["tools"] = serde_json::json!(api_tools);
+        }
+        // Same switch as the one-shot paths: a thinking-capable model must answer
+        // directly here too, or its reasoning trace takes the budget the tool call
+        // needs.
+        if config.disable_thinking {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+            // Ollama honours `reasoning_effort` and ignores `chat_template_kwargs`; Rapid-MLX is
+            // the reverse. Sending both lets the switch work on whichever backend `api_url` is.
+            body["reasoning_effort"] = serde_json::json!("none");
         }
 
         tracing::info!(
@@ -818,7 +1001,7 @@ impl LlmActor {
         // request body and then silence.
         let started = std::time::Instant::now();
         let response = self
-            .post_with_retry(&api_url, &body, "LLM chat request")
+            .post_with_retry(&api_url, &config.api_key, &body, "LLM chat request")
             .await?;
 
         let status = response.status();
@@ -1045,18 +1228,31 @@ impl LlmActor {
         &self,
         prompt: &str,
     ) -> Result<tokio::sync::mpsc::Receiver<String>, ActorError> {
-        let body = serde_json::json!({
-            "model": self.config.model,
+        // Streaming is a base-role request: the agent loop's own connection.
+        let config = &self.configs.base;
+        let mut body = serde_json::json!({
+            "model": config.model,
             "messages": [
                 {"role": "user", "content": prompt}
             ],
-            "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
+            "max_tokens": config.max_tokens,
+            "temperature": config.temperature,
             "stream": true,
         });
+        if config.disable_thinking {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+            // Ollama honours `reasoning_effort` and ignores `chat_template_kwargs`; Rapid-MLX is
+            // the reverse. Sending both lets the switch work on whichever backend `api_url` is.
+            body["reasoning_effort"] = serde_json::json!("none");
+        }
 
         let response = self
-            .post_with_retry(&self.config.api_url, &body, "LLM stream request")
+            .post_with_retry(
+                &config.api_url,
+                &config.api_key,
+                &body,
+                "LLM stream request",
+            )
             .await?;
 
         let status = response.status();
@@ -1119,11 +1315,22 @@ impl Actor for LlmActor {
                 role,
                 reply_to,
             } => {
+                let result = self.complete(&prompt, role).await.map(|c| c.text);
+                let _ = reply_to.send(result);
+            }
+            LlmMessage::CompleteWithUsage {
+                prompt,
+                role,
+                reply_to,
+            } => {
                 let result = self.complete(&prompt, role).await;
                 let _ = reply_to.send(result);
             }
             LlmMessage::CompleteDefault { prompt, reply_to } => {
-                let result = self.complete(&prompt, LlmModelRole::Default).await;
+                let result = self
+                    .complete(&prompt, LlmModelRole::Default)
+                    .await
+                    .map(|c| c.text);
                 let _ = reply_to.send(result);
             }
             LlmMessage::CompleteWithMessages { messages, reply_to } => {
@@ -1142,23 +1349,109 @@ impl Actor for LlmActor {
                 let result = self.stream_complete(&prompt).await;
                 let _ = reply_to.send(result);
             }
-            LlmMessage::UpdateConfig { config, reply_to } => {
+            LlmMessage::UpdateConfig { configs, reply_to } => {
                 tracing::info!(
-                    "LlmActor: updating config (model={}, url={}, strict_mode={})",
-                    config.model,
-                    config.api_url,
-                    config.strict_mode
+                    "LlmActor: updating config (base={}, planning={}, coding={})",
+                    configs.base.model,
+                    configs.planning.model,
+                    configs.coding.model
                 );
-                self.config = config;
+                self.configs = configs;
                 let _ = reply_to.send(Ok(()));
             }
         }
     }
 }
 
+/// Write one outgoing prompt to the rolling prompt log, and return its path.
+///
+/// The prompt itself, not a summary: the log line in `complete` reports the
+/// size, but the text is what shows what was actually asked — an instruction a
+/// reply ignored, a component a plan dropped, a `TODO` a fill left in place.
+/// When a reply comes back wrong, the question is the first thing to read.
+///
+/// Best-effort throughout: a diagnostic that cannot be written must never fail
+/// the request that was about to send it, so every filesystem error comes back
+/// as `None`.
+pub(crate) fn keep_prompt(role: LlmModelRole, prompt: &str) -> Option<PathBuf> {
+    keep_prompt_under(&prompt_log_root(), role, prompt)
+}
+
+/// [`keep_prompt`] against an explicit directory, so a test can read what it wrote.
+pub(crate) fn keep_prompt_under(root: &Path, role: LlmModelRole, prompt: &str) -> Option<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    // Role and length in the name, so `ls` answers "was this the long coding
+    // prompt or the short review one?" without opening anything.
+    let path = root.join(format!(
+        "{stamp}-{}-{}.txt",
+        role_slug(role),
+        prompt.chars().count()
+    ));
+    std::fs::create_dir_all(root).ok()?;
+    std::fs::write(&path, prompt).ok()?;
+    prune_prompts(root, KEPT_PROMPTS);
+    Some(path)
+}
+
+/// Where [`keep_prompt`] writes: `<config>/logs/prompts/`, beside the other
+/// per-run diagnostics.
+fn prompt_log_root() -> PathBuf {
+    crate::config::config_dir().join("logs").join("prompts")
+}
+
+/// The role as a filename component: `base`, `planning`, `coding`, `freeform`.
+fn role_slug(role: LlmModelRole) -> &'static str {
+    match role {
+        LlmModelRole::Default => "base",
+        LlmModelRole::Planning => "planning",
+        LlmModelRole::Coding => "coding",
+        LlmModelRole::Freeform => "freeform",
+    }
+}
+
+/// Drop the oldest kept prompts beyond `keep`.
+///
+/// The filename starts with the epoch millisecond it was written at, so sorting
+/// the names sorts them chronologically and no metadata has to be read.
+fn prune_prompts(root: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort();
+    for stale in &files[..files.len() - keep] {
+        let _ = std::fs::remove_file(stale);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's usage, when absent, is zeros — a caller must not mistake a missing
+    /// `usage` object for a zero-cost request.
+    #[test]
+    fn usage_defaults_to_zero() {
+        assert_eq!(LlmUsage::default().total(), 0);
+        assert_eq!(
+            LlmUsage {
+                prompt_tokens: 7,
+                completion_tokens: 5,
+            }
+            .total(),
+            12
+        );
+    }
 
     /// The statuses a waking server produces are retried; a definitive answer
     /// is not. The 4xx arm is the one that matters: a refused prompt must not
@@ -1272,8 +1565,12 @@ mod tests {
     /// tidy-up" puts them back and the collapse returns dressed as a model bug.
     #[test]
     fn coding_sends_no_repetition_penalties() {
-        let actor = LlmActor::new(LlmConfig::default());
-        let body = actor.request_body("rewrite this file", LlmModelRole::Coding, "coding-model");
+        let actor = LlmActor::new(LlmRoleConfigs::all_from(one_entry(
+            "coding-model",
+            8192,
+            0.2,
+        )));
+        let body = actor.request_body("rewrite this file", LlmModelRole::Coding);
 
         assert!(
             body.get("frequency_penalty").is_none(),
@@ -1284,10 +1581,11 @@ mod tests {
             "coding body must not carry a presence penalty: {body}"
         );
 
-        // The knobs that *are* deliberate, so this test fails if the arm is gutted instead.
-        assert_eq!(body["temperature"], 0.2);
+        // The knobs that *are* deliberate, so this test fails if the arm is gutted instead — and
+        // they come from the coding entry, so a profile's own model and budget reach the wire.
+        assert_eq!(temperature(&body), 0.2f32 as f64);
         assert_eq!(body["model"], "coding-model");
-        assert_eq!(body["max_tokens"], LlmConfig::default().coding_max_tokens);
+        assert_eq!(body["max_tokens"], 8192);
     }
 
     /// Planning keeps both penalties: its loop was reproduced at temperature 0 on JSON output,
@@ -1295,12 +1593,209 @@ mod tests {
     /// (A guard against "remove the penalties everywhere" as the fix for the coding collapse.)
     #[test]
     fn planning_still_sends_repetition_penalties() {
-        let actor = LlmActor::new(LlmConfig::default());
-        let body = actor.request_body("plan this", LlmModelRole::Planning, "planning-model");
+        let actor = LlmActor::new(LlmRoleConfigs::all_from(one_entry(
+            "planning-model",
+            10000,
+            0.2,
+        )));
+        let body = actor.request_body("plan this", LlmModelRole::Planning);
 
         assert_eq!(body["frequency_penalty"], 0.3);
         assert_eq!(body["presence_penalty"], 0.3);
         assert_eq!(body["response_format"]["type"], "json_object");
         assert_eq!(body["model"], "planning-model");
+        // The planning budget is the entry's own, so a truncated plan can be lifted
+        // to the server's output ceiling without touching any other role.
+        assert_eq!(body["max_tokens"], 10000);
+    }
+
+    /// **Each role reads the entry it is assigned to.** The profile assigned to planning may name
+    /// a different endpoint, key, model and budget from the base one — that is what "planning runs
+    /// on the local server" means — so the resolution is pinned here and a future refactor cannot
+    /// quietly collapse the three roles back onto one entry.
+    #[test]
+    fn each_role_reads_the_entry_it_is_assigned_to() {
+        let actor = LlmActor::new(LlmRoleConfigs {
+            base: one_entry("base-model", 4096, 0.7),
+            planning: one_entry("planning-model", 10000, 0.2),
+            coding: one_entry("coding-model", 8192, 0.15),
+        });
+
+        let base = actor.request_body("chat", LlmModelRole::Default);
+        assert_eq!(base["model"], "base-model");
+        assert_eq!(base["max_tokens"], 4096);
+        assert_eq!(temperature(&base), 0.7f32 as f64);
+
+        let planning = actor.request_body("plan", LlmModelRole::Planning);
+        assert_eq!(planning["model"], "planning-model");
+        assert_eq!(planning["max_tokens"], 10000);
+        assert_eq!(temperature(&planning), 0.2f32 as f64);
+
+        let coding = actor.request_body("code", LlmModelRole::Coding);
+        assert_eq!(coding["model"], "coding-model");
+        assert_eq!(coding["max_tokens"], 8192);
+        assert_eq!(temperature(&coding), 0.15f32 as f64);
+
+        // Freeform follows planning: brainstorm turns are long, low-temperature
+        // generation of the same kind…
+        let freeform = actor.request_body("brainstorm", LlmModelRole::Freeform);
+        assert_eq!(freeform["model"], "planning-model");
+        assert_eq!(freeform["max_tokens"], 10000);
+        // …but without the JSON envelope, which would make DeepSeek reject a prose prompt.
+        assert!(freeform.get("response_format").is_none());
+    }
+
+    /// The body's `temperature` as the number the JSON actually holds.
+    ///
+    /// A `f32` does not round-trip to the decimal literal once serialized
+    /// (`0.2f32` becomes `0.20000000298023224`), so comparisons go through the
+    /// same widening the serializer does rather than against the literal.
+    fn temperature(body: &Value) -> f64 {
+        body["temperature"].as_f64().expect("temperature in body")
+    }
+
+    /// A `LlmConfig` carrying the model, budget and temperature a request should send.
+    fn one_entry(model: &str, max_tokens: u32, temperature: f32) -> LlmConfig {
+        LlmConfig {
+            model: model.to_string(),
+            max_tokens,
+            temperature,
+            ..LlmConfig::default()
+        }
+    }
+
+    /// A thinking-capable model is told not to reason on **every** role when the config asks for it —
+    /// and the body is untouched when it does not, so a provider that does not accept the field
+    /// (DeepSeek) keeps receiving exactly what it did before.
+    ///
+    /// This is the switch that stopped the 27B spending a plan's whole output budget on its
+    /// reasoning trace (which it writes into `content`) and returning no JSON at
+    /// `finish_reason=length`.
+    #[test]
+    fn disable_thinking_adds_the_chat_template_kwarg_only_when_asked() {
+        const ROLES: [LlmModelRole; 4] = [
+            LlmModelRole::Planning,
+            LlmModelRole::Coding,
+            LlmModelRole::Freeform,
+            LlmModelRole::Default,
+        ];
+
+        let off = LlmActor::new(LlmRoleConfigs::default());
+        for role in ROLES {
+            let body = off.request_body("x", role);
+            assert!(
+                body.get("chat_template_kwargs").is_none(),
+                "{role:?} must not carry the kwarg unless asked: {body}"
+            );
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "{role:?} must not carry reasoning_effort unless asked: {body}"
+            );
+        }
+
+        // On for every entry, not just the planning one: the switch belongs to the
+        // connection, and each role may be pointed at a different model.
+        let on = LlmActor::new(LlmRoleConfigs::all_from(LlmConfig {
+            disable_thinking: true,
+            ..LlmConfig::default()
+        }));
+        for role in ROLES {
+            let body = on.request_body("x", role);
+            assert_eq!(
+                body["chat_template_kwargs"]["enable_thinking"],
+                serde_json::json!(false),
+                "{role:?} must disable thinking when asked: {body}"
+            );
+            // Ollama ignores `chat_template_kwargs` and honours this field instead, so both must
+            // be present for the switch to work on either local backend.
+            assert_eq!(
+                body["reasoning_effort"],
+                serde_json::json!("none"),
+                "{role:?} must set reasoning_effort=none when asked: {body}"
+            );
+        }
+    }
+
+    /// Dropping the planning penalties is what stops a local Qwen3 looping in the JSON string it
+    /// writes (measured: see `LlmConfig::disable_repetition_penalties`), and it must touch nothing
+    /// else — the json_object envelope stays, so a truncated plan is still impossible to mistake
+    /// for prose.
+    #[test]
+    fn disable_repetition_penalties_drops_only_those_two_keys() {
+        let on = LlmActor::new(LlmRoleConfigs::all_from(LlmConfig {
+            disable_repetition_penalties: true,
+            ..one_entry("planning-model", 10000, 0.2)
+        }));
+        let body = on.request_body("plan this", LlmModelRole::Planning);
+
+        assert!(
+            body.get("frequency_penalty").is_none(),
+            "frequency penalty must be gone: {body}"
+        );
+        assert!(
+            body.get("presence_penalty").is_none(),
+            "presence penalty must be gone: {body}"
+        );
+        // Everything the planning arm is for survives.
+        assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(temperature(&body), 0.2f32 as f64);
+        assert_eq!(body["max_tokens"], 10000);
+        assert_eq!(body["model"], "planning-model");
+
+        // And the switch is off by default, so the guard this replaced still holds.
+        let off = LlmActor::new(LlmRoleConfigs::all_from(one_entry(
+            "planning-model",
+            10000,
+            0.2,
+        )));
+        let body = off.request_body("plan this", LlmModelRole::Planning);
+        assert_eq!(body["frequency_penalty"], 0.3);
+        assert_eq!(body["presence_penalty"], 0.3);
+    }
+
+    /// The prompt log keeps the text that was sent — the instruction a wrong
+    /// answer ignored is only visible here — and names it so `ls` can tell the
+    /// long planning prompt from the short review one.
+    #[test]
+    fn keep_prompt_writes_the_text_and_names_the_role_and_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = keep_prompt_under(tmp.path(), LlmModelRole::Planning, "open each bus").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "open each bus",
+            "the file is the prompt verbatim"
+        );
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.contains("planning"), "role in the name: {name}");
+        assert!(name.contains("-13.txt"), "length in the name: {name}");
+    }
+
+    /// The window is what keeps a 46 k-char prompt log from filling the disk:
+    /// only the newest `keep` survive, and the timestamp prefix is what makes
+    /// "newest" a plain name sort.
+    #[test]
+    fn prune_prompts_keeps_only_the_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        for stamp in 1..=6 {
+            std::fs::write(tmp.path().join(format!("{stamp:04}-planning-10.txt")), "x").unwrap();
+        }
+
+        prune_prompts(tmp.path(), 3);
+
+        let mut names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "0004-planning-10.txt",
+                "0005-planning-10.txt",
+                "0006-planning-10.txt",
+            ]
+        );
     }
 }

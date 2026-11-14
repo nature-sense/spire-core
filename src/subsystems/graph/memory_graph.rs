@@ -136,6 +136,18 @@ pub enum MemoryGraphMessage {
         data_dir: PathBuf,
         reply_to: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    /// Let go of the open store, releasing its WAL writer lock.
+    ///
+    /// A SeleneDB store is guarded by an exclusive OS-level lock on its WAL file, so two actors
+    /// cannot hold the same `data_dir` at once — a second `Initialize` on a store someone else has
+    /// open fails rather than sharing it. That is what makes this message necessary: an actor that
+    /// opened a store for reading (the app's library graph) has to step aside before another one
+    /// claims the same store for writing (`project/open` on the library itself).
+    ///
+    /// The embedder is kept; the next `Initialize` reopens the store.
+    Release {
+        reply_to: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     /// Initialize the graph for a bulk-import store: fresh stores (no existing
     /// snapshot) get a WAL-less in-memory graph whose writes avoid per-op WAL
     /// fsync (order-of-magnitude faster for 15k+ feature imports, durable via
@@ -521,6 +533,24 @@ impl MemoryGraphActor {
         self.snapshot_task_handle = Some(handle);
 
         Ok(())
+    }
+
+    /// Drop this actor's handle to the open store, releasing its WAL writer lock.
+    ///
+    /// The snapshot task holds its own `Arc<GraphDb>`, so stopping it is part of releasing the
+    /// store: aborting and **awaiting** it guarantees the task's future — and with it that `Arc` —
+    /// is gone before `graph_db` is dropped. Without the await, the lock would outlive the handle
+    /// for however long the task happened to live, and the next `Initialize` on the same directory
+    /// would fail against a lock nobody is using.
+    async fn release_graph(&mut self) {
+        self.snapshot_tx = None;
+        if let Some(handle) = self.snapshot_task_handle.take() {
+            handle.abort();
+            // `JoinError::Cancelled` is the expected outcome; nothing is left to log.
+            let _ = handle.await;
+        }
+        self.graph_db = None;
+        self.data_dir = None;
     }
 
     /// Initialize a WAL-less in-memory graph bound to `data_dir` for snapshot
@@ -2438,8 +2468,22 @@ impl Actor for MemoryGraphActor {
     async fn handle(&mut self, msg: Self::Message) {
         match msg {
             MemoryGraphMessage::Initialize { data_dir, reply_to } => {
-                let result = self.init_graph(&data_dir);
+                // Re-initialising the store this actor already holds is a no-op. Recovering the
+                // same directory again would fail against this actor's own WAL writer lock, so a
+                // caller that asks twice (a read that re-initialises lazily on every pass, or
+                // `project/open` run twice on one directory) gets the open graph instead of an
+                // error about a lock it holds itself.
+                let result = if self.graph_db.is_some() && self.data_dir.as_ref() == Some(&data_dir)
+                {
+                    Ok(())
+                } else {
+                    self.init_graph(&data_dir)
+                };
                 let _ = reply_to.send(result);
+            }
+            MemoryGraphMessage::Release { reply_to } => {
+                self.release_graph().await;
+                let _ = reply_to.send(Ok(()));
             }
             MemoryGraphMessage::InitializeInMemory { data_dir, reply_to } => {
                 // Fresh store → WAL-less in-memory graph (fast bulk imports,

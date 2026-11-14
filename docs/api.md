@@ -314,11 +314,14 @@ with `Commit`/`Rollback`.
 ### `subsystems::llm` — `LlmActor`
 
 ```rust
-pub enum LlmModelRole { Default, Planning, Coding }   // selects planning/coding model
+pub enum LlmModelRole { Default, Planning, Coding, Freeform }  // selects the profile
 pub struct LlmConfig { pub api_url: String, pub api_key: String, pub model: String,
-                       pub max_tokens: u32, pub coding_max_tokens: u32, pub temperature: f32,
-                       pub strict_mode: bool, pub planning_model: String,
-                       pub coding_model: String }     // Default available
+                       pub max_tokens: u32, pub temperature: f32,
+                       pub disable_thinking: bool,
+                       pub disable_repetition_penalties: bool,
+                       pub strict_mode: bool }        // ONE model connection
+pub struct LlmRoleConfigs { pub base: LlmConfig, pub planning: LlmConfig,
+                            pub coding: LlmConfig }   // the resolved triple
 pub enum LlmMessage {
     Complete { prompt: String, role: LlmModelRole, reply_to: Responder<String> },
     CompleteDefault { prompt: String, reply_to: Responder<String> },
@@ -326,14 +329,24 @@ pub enum LlmMessage {
     CompleteWithTools { messages: Vec<ChatMessageData>, tools: Vec<ToolInfo>,
                         reply_to: Responder<String> },
     Stream { prompt: String, reply_to: oneshot::Sender<Result<mpsc::Receiver<String>, ActorError>> },
-    UpdateConfig { config: LlmConfig, reply_to: Responder<()> },
+    UpdateConfig { configs: LlmRoleConfigs, reply_to: Responder<()> },
 }
-pub fn LlmActor::new(config: LlmConfig) -> Self
+pub fn LlmActor::new(configs: LlmRoleConfigs) -> Self
+pub fn LlmRoleConfigs::all_from(config: LlmConfig) -> Self    // every role on one entry
+pub fn LlmRoleConfigs::for_role(&self, role: LlmModelRole) -> &LlmConfig
 pub async fn complete_prompt(&self, prompt: &str, role: LlmModelRole) -> Result<String, ActorError>
 ```
-**Purpose:** DeepSeek-compatible chat completions with planning/coding model
-selection, streaming, and OpenAI-compatible `tools` arrays. Guards on a missing
-API key.
+**Purpose:** DeepSeek-compatible chat completions with streaming and
+OpenAI-compatible `tools` arrays. `LlmConfig` is **one model connection** — a
+model, its endpoint, its key, its output budget and its sampling switches — and a
+role names which one a request uses (`Default` → base, `Planning`/`Freeform` →
+planning, `Coding` → coding). Two roles may share one entry. What the role still
+adds to the body is what the role *means* (Planning asks for the
+`json_object` envelope and carries the anti-repetition guard). Guards on a
+missing API key for the entry the role resolves to.
+**Notes:** `UpdateConfig` carries all three entries at once because they are
+resolved together — a half-applied swap would leave two roles on one store state
+and one on another.
 
 ### `subsystems::mcp` — `McpClientActor`
 
@@ -620,26 +633,76 @@ build MCP servers via their `_build_system` tool.
 ## config
 
 User-level (global) configuration under `~/.spire` (overridable via
-`$SPIRE_CONFIG_DIR`). LLM settings live in `llm-config.json`; the shared RAG
-corpus lives in the knowledge dir.
+`$SPIRE_CONFIG_DIR`). The LLM settings are **named profiles** in
+`llm-profiles.json`, where a profile is one model connection (model + endpoint +
+key + output budget + sampling settings), plus an `assignment` naming the profile
+each role — `base` (agent loop, chat, tools), `planning` and `coding` — uses. The
+pre-profile `llm-config.json` still holds the global web-search key, and its
+`deepseek.*` settings are adopted into three profiles (`deepseek`,
+`deepseek-planning`, `deepseek-coding`) on first read, so an upgrade keeps the
+configuration it had. The shared RAG corpus lives in the knowledge dir.
 
 ```rust
-pub fn config_dir() -> PathBuf;                       // $SPIRE_CONFIG_DIR | ~/.spire
+pub fn config_dir() -> PathBuf;                       // $SPIRE_CONFIG_DIR | ~/.spire/<app>
 pub fn llm_config_path() -> PathBuf;                  // config_dir()/llm-config.json
+pub fn llm_profiles_path() -> PathBuf;                // config_dir()/llm-profiles.json
 pub fn knowledge_dir() -> PathBuf;                    // $SPIRE_KNOWLEDGE_DIR | ~/.spire/knowledge
-pub fn load_global_llm_config() -> LlmConfig;         // deepseek.* keys → LlmConfig
-pub fn get_global_llm_config_key(key: &str) -> Option<String>;
-pub fn set_global_llm_config_key(key: &str, value: &str) -> Result<LlmConfig, String>; // atomic write
-pub fn global_config_json() -> Value;                 // settings payload for the UI
-pub const DEEPSEEK_KEYS: [&str; 5];                   // deepseek.api_key, .model, .api_url,
-                                                      // .planning_model, .coding_model
+
+pub struct LlmAssignment { pub base: String, pub planning: String, pub coding: String }
+pub struct LlmProfiles { pub assignment: LlmAssignment,
+                         pub profiles: BTreeMap<String, LlmConfig> }
+impl LlmProfiles {
+    pub fn profile_for_role(&self, role: &str) -> Option<&LlmConfig>;
+    pub fn roles_using(&self, name: &str) -> Vec<String>;
+    pub fn resolve(&self) -> LlmRoleConfigs;          // the concrete triple
+}
+pub fn llm_profiles() -> LlmProfiles;
+pub fn llm_profiles_json() -> Value;                  // { assignment, profiles: [{ name, config }] }
+pub fn list_llm_profiles() -> Vec<String>;            // name order
+pub fn base_llm_profile_name() -> String;             // the base role's profile
+pub fn roles_using_llm_profile(name: &str) -> Vec<String>;
+pub fn load_llm_profile(name: &str) -> Option<LlmConfig>;
+pub fn save_llm_profile(name: &str, config: &LlmConfig) -> Result<(), String>;
+pub fn delete_llm_profile(name: &str) -> Result<(), String>;   // refuses an assigned profile
+pub fn assign_llm_role(role: &str, name: &str) -> Result<LlmAssignment, String>;
+pub fn assign_all_llm_roles(name: &str) -> Result<LlmAssignment, String>;
+
+pub fn resolve_llm_configs() -> LlmRoleConfigs;       // what to push into the LlmActor
+pub fn load_global_llm_config() -> LlmConfig;         // the BASE entry
+pub fn get_global_llm_config_key(key: &str) -> Option<String>;  // deepseek.* → base entry
+pub fn set_global_llm_config_key(key: &str, value: &str) -> Result<LlmConfig, String>; // atomic
+pub fn global_config_json() -> Value;                 // flat settings payload for the UI
+pub const LLM_ROLES: [&str; 3] = ["base", "planning", "coding"];
+pub const LEGACY_PROFILE_NAME: &str = "deepseek";
+pub const DEEPSEEK_KEYS: [&str; 11];                  // deepseek.api_key, .model, .api_url,
+                                                      // .max_tokens, .temperature,
+                                                      // .disable_thinking,
+                                                      // .disable_repetition_penalties,
+                                                      // .strict_mode, .base_profile,
+                                                      // .planning_profile, .coding_profile
 pub const WEB_SEARCH_KEYS: [&str; 1];                 // tavily.api_key
 ```
-**Purpose:** one shared settings store for LLM + web-search keys, readable by any
-actor without message traffic. `set_global_llm_config_key` writes via temp-file +
-rename (atomic).
-**Notes:** tests use the `SPIRE_CONFIG_DIR` / `SPIRE_KNOWLEDGE_DIR` overrides to
-avoid touching the user's real `~/.spire`.
+**Purpose:** one shared settings store for LLM profiles + web-search keys,
+readable by any actor without message traffic. Every writer (`save_llm_profile`,
+`assign_llm_role`, `set_global_llm_config_key`) writes via temp-file + rename, so
+an interrupted write leaves the previous file whole.
+**Notes:** `resolve_llm_configs()` is the call startup, the FFI reload path and
+every settings RPC make, and what they push through a single
+`LlmMessage::UpdateConfig`. `load_global_llm_config()` keeps its old signature and
+returns the **base** entry — the profile the agent loop, chat and tools use — so a
+caller that only wants "the LLM settings" needs no change. A `deepseek.*` setting
+key addresses that same base entry, so the pre-profile per-key writer edits the
+live configuration instead of a second copy; `deepseek.base_profile`,
+`.planning_profile` and `.coding_profile` are assignments, not settings.
+`tavily.api_key` stays in `llm-config.json` because a web-search key is global,
+not a property of a model. `delete_llm_profile` refuses a profile any role is
+assigned to — point the role elsewhere first, so a delete never strands the LLM on
+the compiled-in defaults. A store written by a build that kept a model per role
+*inside* one profile is split on read into `<name>`, `<name>-planning` and
+`<name>-coding` entries, keeping each role's model, budget and 0.2 temperature —
+and the upgraded store is written straight back, so the split happens once.
+Tests use the `SPIRE_CONFIG_DIR` / `SPIRE_KNOWLEDGE_DIR` overrides to avoid
+touching the user's real `~/.spire`.
 
 ## analyzer
 

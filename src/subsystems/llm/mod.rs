@@ -4,7 +4,7 @@
 //! LLM subsystem — language-model client + prompt management.
 
 pub mod llm;
-pub use llm::{LlmActor, LlmConfig, LlmMessage};
+pub use llm::{LlmActor, LlmConfig, LlmMessage, LlmRoleConfigs};
 
 use tokio::sync::mpsc;
 
@@ -20,7 +20,8 @@ pub struct LlmHandles {
 
 /// Cohesive actor group for LLM/AI.
 pub struct LlmSubsystem {
-    pub config: LlmConfig,
+    /// The entry each role resolves to at spawn time; `UpdateConfig` replaces it.
+    pub configs: LlmRoleConfigs,
 }
 
 impl Subsystem for LlmSubsystem {
@@ -31,7 +32,7 @@ impl Subsystem for LlmSubsystem {
         let _ = registry.register::<LlmMessage>("llm.client", tx.clone());
         // Compatibility alias — existing FFI/main.rs consumers still resolve.
         let _ = registry.register::<LlmMessage>("llm", tx.clone());
-        let _join = LlmActor::new(self.config).spawn(rx);
+        let _join = LlmActor::new(self.configs).spawn(rx);
         LlmHandles { tx }
     }
 

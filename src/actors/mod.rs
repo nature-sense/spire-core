@@ -32,7 +32,7 @@ pub use messages::{ToolInfo, ToolMessage};
 // Re-export subsystem-owned actor types at the legacy flat paths.
 pub use crate::subsystems::chat::chat::{ChatActor, ChatMessage};
 pub use crate::subsystems::graph::memory_graph::{MemoryGraphActor, MemoryGraphMessage};
-pub use crate::subsystems::llm::llm::{LlmActor, LlmConfig, LlmMessage};
+pub use crate::subsystems::llm::llm::{LlmActor, LlmConfig, LlmMessage, LlmRoleConfigs};
 pub use crate::subsystems::mcp::mcp_client::{McpClientActor, McpClientMessage};
 pub use crate::subsystems::tools::file_watcher::{
     FileChangeKind, FileChangeNotification, FileEventBatch, FileEventInfo, FileWatcherActor,
