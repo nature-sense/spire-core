@@ -4,7 +4,10 @@
 //! LLM subsystem — language-model client + prompt management.
 
 pub mod llm;
-pub use llm::{LlmActor, LlmConfig, LlmMessage, LlmRoleConfigs};
+pub use llm::{
+    AppleFoundationModelsBackend, CompletionBackend, LlmActor, LlmConfig, LlmMessage, LlmProvider,
+    LlmRoleConfigs,
+};
 
 use tokio::sync::mpsc;
 

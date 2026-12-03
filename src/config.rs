@@ -30,7 +30,7 @@
 //! dir, with no `<app>` layer. That is what tests and CI set, and it is the
 //! pre-scope layout, so [`migrate_legacy_layout`] has nothing to adopt into it.
 
-use crate::actors::{LlmConfig, LlmRoleConfigs};
+use crate::actors::{LlmConfig, LlmProvider, LlmRoleConfigs};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -404,6 +404,7 @@ fn split_role_profiles(legacy: &MultiModelProfiles) -> LlmProfiles {
     let mut assigned = false;
     for (name, config) in &legacy.profiles {
         let base = LlmConfig {
+            provider: LlmProvider::default(),
             api_url: config.api_url.clone(),
             api_key: config.api_key.clone(),
             model: config.model.clone(),
@@ -735,6 +736,8 @@ fn legacy_entries_from_map(map: &Map<String, Value>) -> (LlmConfig, LlmConfig, L
         }
     };
     let base = LlmConfig {
+        // The flat store predates providers: every entry in it is an HTTP endpoint.
+        provider: LlmProvider::default(),
         api_key: get("deepseek.api_key", ""),
         model: get("deepseek.model", &default.model),
         api_url: get("deepseek.api_url", &default.api_url),
