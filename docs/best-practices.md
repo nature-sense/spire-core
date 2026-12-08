@@ -8,7 +8,7 @@ Patterns that keep `spire-core` actors fast, correct, and maintainable.
 ## Actor construction & wiring
 
 - **Cache service senders at `init`/construction, never per message.** Look up
-  `ctx.service::<M>("name")` once in a `ChildActor::init` (or in a constructor
+  `ctx.service::<M>("name")` once in a `ChildActorSystem::init` (or in a constructor
   that receives the registry) and store the sender in a field. The registry is
   `Mutex`-backed — reading it on the hot path serializes every message.
 - **Register every long-lived sender under a stable string name** in the

@@ -28,8 +28,8 @@ This document is the crate overview. Detailed guides live in [`docs/`](docs/):
 `spire-core` is a **library**, not a binary. It packages the core services of the
 Spire AI coding platform:
 
-- **Actor framework** — every service is an actor (`Actor`, `ChildActor`, or a
-  `Subsystem` group) running on Tokio, communicating via typed `mpsc` mailboxes
+- **Actor framework** — every service is an actor (`Actor` or `ChildActorSystem`)
+  running on Tokio, communicating via typed `mpsc` mailboxes
   and oneshot request/reply. The framework itself lives in the dependency
   `spire-actor`; `spire-core` supplies the domain actors.
 - **MCP client** — connects to external MCP servers (stdio or HTTP) and

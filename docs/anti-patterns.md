@@ -10,8 +10,8 @@ Things that break or silently degrade `spire-core`, and what to do instead.
 `registry.get` locks a `Mutex<HashMap>` and type-checks every call. Doing it per
 message serializes the actor and burns cycles.
 
-**Instead:** resolve once in `ChildActor::init` (or in the constructor) and cache
-  the `mpsc::Sender` in a field. `ChildContext::service` exists exactly for this.
+**Instead:** resolve once in `ChildActorSystem::init` (or in the constructor) and cache
+  the `mpsc::Sender` in a field. `ChildSystemContext::service` exists exactly for this.
 
 ## 2. Blocking the actor's `handle()`
 

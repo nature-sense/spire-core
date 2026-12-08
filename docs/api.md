@@ -408,7 +408,7 @@ context.
 
 ## modules
 
-Long-lived top-level `Actor`s (they implement `Actor`, not `ChildActor`)
+Long-lived top-level `Actor`s (they implement `Actor`, not `ChildActorSystem`)
 registered under stable keys. Each exposes its own message enum and a `ListTools`
 message for uniform capability discovery. All replies use `Responder<T>`
 (`oneshot::Sender<Result<T, ActorError>>`).
@@ -461,7 +461,7 @@ pub enum TerminalMessage { /* execute command, capture output, … */ }
 Registered as `"terminal"`.
 
 **Construction note:** consumers spawn these with
-`spawn_module(Module::new())` (a `ChildActor` → top-level `Actor` adapter) and
+`spawn_module(Module::new())` (a `ChildActorSystem` → top-level `Actor` adapter) and
 register the resulting sender under the module key.
 
 ## models

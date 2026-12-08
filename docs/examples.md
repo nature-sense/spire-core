@@ -74,15 +74,15 @@ impl Actor for PingActor {
 }
 ```
 
-## 4. ChildActor with a cached service sender
+## 4. ChildActorSystem with a cached service sender
 
-Use `ChildActor` when an actor needs its own mini-system or must resolve services
+Use `ChildActorSystem` when an actor needs its own mini-system or must resolve services
 once at startup. Cache senders in `init` — never call `registry.get` per message.
 
 ```rust
 use async_trait::async_trait;
 use spire_actor::{
-    spawn_child, ChildActor, ChildContext, ServiceRegistry,
+    spawn_child_system, ChildActorSystem, ChildSystemContext, ServiceRegistry,
 };
 use spire_core::actors::{ActorSystem, ChatActor, ChatMessage};
 use std::sync::Arc;
@@ -94,14 +94,14 @@ pub enum ProbeMsg {
 pub struct ChatProbe { chat_tx: Option<mpsc::Sender<ChatMessage>> }
 
 #[async_trait]
-impl ChildActor for ChatProbe {
+impl ChildActorSystem for ChatProbe {
     type Message = ProbeMsg;
 
-    fn init(&mut self, ctx: &mut ChildContext) {
+    fn init(&mut self, ctx: &mut ChildSystemContext) {
         self.chat_tx = ctx.service("chat");   // cached once
     }
 
-    async fn handle(&mut self, _ctx: &ChildContext, msg: Self::Message) {
+    async fn handle(&mut self, _ctx: &ChildSystemContext, msg: Self::Message) {
         let ProbeMsg::GetActive(reply) = msg;
         let (tx, rx) = oneshot::channel();
         let _ = self.chat_tx.as_ref().unwrap().send(ChatMessage::GetActive { reply_to: tx }).await;
@@ -117,7 +117,7 @@ async fn main() {
     let (chat_tx, _h) = system.spawn(ChatActor::new());
     registry.register("chat", chat_tx).unwrap();
 
-    let probe_tx = spawn_child(&system, registry, |_ctx| ChatProbe { chat_tx: None });
+    let probe_tx = spawn_child_system(&system, registry, |_ctx| ChatProbe { chat_tx: None });
     let (tx, rx) = oneshot::channel();
     probe_tx.send(ProbeMsg::GetActive(tx)).await.unwrap();
     println!("active: {:?}", rx.await.unwrap());

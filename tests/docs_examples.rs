@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use spire_actor::{spawn_child, ChildActor, ChildContext, ServiceRegistry};
+use spire_actor::{spawn_child_system, ChildActorSystem, ChildSystemContext, ServiceRegistry};
 use spire_core::actors::{
     Actor, ActorSystem, ChatActor, ChatMessage, FilesystemMessage, FilesystemModule,
     MemoryGraphActor, MemoryGraphMessage, RagActor, RagMessage, TileActor, TileFilters,
@@ -125,7 +125,7 @@ async fn doc_example_3_custom_actor() {
 }
 
 // ============================================================================
-// docs/examples.md → §4 ChildActor with a cached service sender
+// docs/examples.md → §4 ChildActorSystem with a cached service sender
 // ============================================================================
 
 pub enum ProbeMsg {
@@ -137,15 +137,15 @@ pub struct ChatProbe {
 }
 
 #[async_trait]
-impl ChildActor for ChatProbe {
+impl ChildActorSystem for ChatProbe {
     type Message = ProbeMsg;
 
-    fn init(&mut self, ctx: &mut ChildContext) {
+    fn init(&mut self, ctx: &mut ChildSystemContext) {
         // Cache the sender once — never look up the registry per message.
         self.chat_tx = ctx.service("chat");
     }
 
-    async fn handle(&mut self, _ctx: &ChildContext, msg: Self::Message) {
+    async fn handle(&mut self, _ctx: &ChildSystemContext, msg: Self::Message) {
         let ProbeMsg::GetActive(reply) = msg;
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -163,11 +163,11 @@ async fn doc_example_4_child_actor_with_cached_service() {
     let system = ActorSystem::new();
     let registry: Arc<ServiceRegistry> = system.registry().clone();
 
-    // Register the chat actor, then spawn a ChildActor that resolves it in init.
+    // Register the chat actor, then spawn a ChildActorSystem that resolves it in init.
     let (chat_tx, _handle) = system.spawn(ChatActor::new());
     registry.register("chat", chat_tx).unwrap();
 
-    let probe_tx = spawn_child(&system, registry, |_ctx| ChatProbe { chat_tx: None });
+    let probe_tx = spawn_child_system(&system, registry, |_ctx| ChatProbe { chat_tx: None });
     let (tx, rx) = oneshot::channel();
     probe_tx.send(ProbeMsg::GetActive(tx)).await.unwrap();
     let active = rx.await.unwrap();

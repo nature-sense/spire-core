@@ -17,13 +17,19 @@
 
 pub mod actors;
 pub mod analyzer;
+pub mod app_model;
 pub mod build_types;
+pub mod components;
+pub mod composition_graph;
 pub mod config;
+pub mod decision;
+pub mod device;
 pub mod embedder;
 pub mod graph;
 pub mod mcp;
 pub mod models;
 pub mod modules;
+pub mod scaffold;
 pub mod spatial;
 pub mod subsystems;
 pub mod tiles;

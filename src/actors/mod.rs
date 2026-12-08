@@ -6,8 +6,8 @@
 //! Coding/development actors (build, project, planning, HAL, coordinator) live
 //! in `spire-code`'s `actors` module and depend on this crate.
 
-// Subsystem-owned actors live in `crate::subsystems::{graph,llm,tools,mcp,chat}`
-// (each subsystem dir owns its actor implementation); this module re-exports
+// Domain actors live in `crate::subsystems::{graph,llm,tools,mcp,chat}`
+// (each directory owns its actor implementation); this module re-exports
 // their public types at the legacy flat paths plus the directly-spawned
 // actors that are not part of a subsystem.
 

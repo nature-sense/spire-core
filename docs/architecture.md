@@ -10,7 +10,7 @@ graph store. It assumes familiarity with Tokio.
 ## Architecture in one paragraph
 
 `spire-core` is a library of **message-driven actors**. A generic framework
-(`spire-actor`) provides `Actor`/`ChildActor`/`Subsystem` and a type-checked
+(`spire-actor`) provides `Actor`/`ChildActorSystem` and a type-checked
 `ServiceRegistry`; domain actors live here and talk only through typed `mpsc`
 mailboxes with oneshot request/reply. The **sole data store** is
 `MemoryGraphActor`, a GQL-fronted wrapper over SeleneDB's `GraphDb`. Read-only
@@ -38,35 +38,21 @@ pub trait Actor: Send + 'static {
 on a Tokio task, and returns `(mpsc::Sender<A::Message>, JoinHandle<()>)`. The
 actor processes messages until every sender is dropped.
 
-### `ChildActor` (a wrapper with its own mini-system)
+### `ChildActorSystem` (a wrapper with its own mini-system)
 
 ```rust
-pub trait ChildActor: Send + 'static {
+pub trait ChildActorSystem: Send + 'static {
     type Message: Send + 'static;
-    fn init(&mut self, ctx: &mut ChildContext);
-    async fn handle(&mut self, ctx: &ChildContext, msg: Self::Message);
+    fn init(&mut self, ctx: &mut ChildSystemContext);
+    async fn handle(&mut self, ctx: &ChildSystemContext, msg: Self::Message);
 }
 ```
 
-A `ChildActor` behaves like a normal actor to the outside world (one sender), but
+A `ChildActorSystem` behaves like a normal actor to the outside world (one sender), but
 internally it can spawn sub-actors via `ctx.spawn(...)` and resolve top-level
 services via `ctx.service::<M>("name")`. **`init` runs exactly once**, before the
-message loop — this is where you cache service senders. `spawn_child` /
-`spawn_child_eager` adapt a `ChildActor` into a top-level `Actor`.
-
-### `Subsystem` (a domain group of actors)
-
-```rust
-pub trait Subsystem: Send + 'static {
-    type Handles;
-    fn spawn(self, registry: &ServiceRegistry) -> Self::Handles;
-    fn actor_count(&self) -> usize;
-}
-```
-
-Subsystems group related actors (e.g. everything for "llm" or "tools"), spawn
-them, and register their senders in the parent `ServiceRegistry`. Actors in one
-subsystem only talk to others through the registry.
+message loop — this is where you cache service senders. `spawn_child_system` /
+`spawn_child_system_eager` adapt a `ChildActorSystem` into a top-level `Actor`.
 
 ### `ActorSystem` and `ServiceRegistry`
 
@@ -110,7 +96,7 @@ Senders are cheap to clone and may outlive the actor (`send()` never blocks for
 long). The actor replies with `let _ = reply_to.send(...);` — the caller's
 receiver may have been dropped, so the result is deliberately ignored.
 
-## Subsystem & module ownership
+## Module ownership
 
 `subsystems/` groups actors by domain; each subdirectory owns its actors and
 re-exports them at legacy flat paths via `actors/mod.rs`:
@@ -121,7 +107,7 @@ re-exports them at legacy flat paths via `actors/mod.rs`:
 - **`subsystems::mcp`** — `McpClientActor`, `McpClientMessage`.
 - **`subsystems::tools`** — `FileWatcherActor` + notifications, `ToolOrchestrator`.
 
-`modules/` are static top-level `Actor`s (plain actors, not `ChildActor`s)
+`modules/` are static top-level `Actor`s (plain actors, not `ChildActorSystem`s)
 registered under stable keys (`"filesystem"`, `"git"`, `"process"`, `"search"`,
 `"terminal"`). Each has its own message enum and tool list (`ListTools`), so the
 LLM tool layer can discover module capabilities uniformly.

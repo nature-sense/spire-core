@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use selene_db_core::db_string::DbString;
@@ -23,10 +24,10 @@ use selene_db_graph::store::RowIndex;
 use selene_db_graph::vector_index::VectorIndexKind;
 use selene_db_graph::vector_search::VectorNodeSearchHit;
 use selene_db_graph::write_txn::WriteTxn;
-use selene_db_graph::CORE_PROVIDER_TAG;
+use selene_db_graph::{GraphError, GraphResult, CORE_PROVIDER_TAG};
 use selene_db_persist::{
-    find_latest_snapshot, snapshot_path, Manifest, SectionCompression, SnapshotConfig,
-    SnapshotFinalizeOutcome, WalConfig, DEFAULT_WAL_FILE_NAME,
+    find_latest_snapshot, snapshot_path, Manifest, PersistError, SectionCompression,
+    SnapshotConfig, SnapshotFinalizeOutcome, WalConfig, DEFAULT_WAL_FILE_NAME,
 };
 
 /// Type for SeleneDB write transactions.
@@ -60,6 +61,64 @@ fn to_db_string_owned(s: String) -> DbString {
     DbString::from_string(s).expect("valid DbString")
 }
 
+// ─── WAL writer-lock retry ─────────────────────────────────────────────
+//
+// Opening or recovering a WAL takes an exclusive lock on the WAL file. That
+// lock lives in the file descriptor, so it is released when the owning writer
+// is dropped — but not necessarily *at* that instant: observed on macOS, a
+// just-closed WAL can still report the lock as held for a few milliseconds
+// under load, and any process that `fork`ed while the WAL was open pins the
+// descriptor (and thus the lock) until it `exec`s.
+//
+// Without a retry, `GraphDb::recover`/`GraphDb::new_with_wal` therefore fail
+// spuriously when they follow a previous instance closely — exactly what a
+// restart does. The lock is never held *persistently* by anything but a real
+// second writer, so a short bounded retry is enough, and it still surfaces a
+// genuine double-open as an error.
+
+/// Total time an open/recover retries while the WAL writer lock is held.
+const WAL_LOCK_RETRY_BUDGET: Duration = Duration::from_millis(500);
+
+/// First sleep between retries; doubles on each subsequent retry.
+const WAL_LOCK_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Cap on the sleep between retries.
+const WAL_LOCK_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(50);
+
+/// True when `error` is the "another writer holds this WAL" signal — the only
+/// open error that is worth retrying, because it can be a lock that is still
+/// being released by its previous owner.
+fn is_wal_writer_lock_held(error: &GraphError) -> bool {
+    matches!(error, GraphError::Persist(PersistError::WriterLockHeld))
+}
+
+/// Run a WAL-backed open, retrying while the WAL writer lock is held.
+///
+/// Each retry re-runs `open` from scratch, i.e. it takes a fresh lock attempt,
+/// so a WAL that is genuinely owned by a live second writer still fails — with
+/// a message that names the lock and the time spent waiting.
+fn with_wal_lock_retry<T>(what: &str, mut open: impl FnMut() -> GraphResult<T>) -> Result<T> {
+    let deadline = Instant::now() + WAL_LOCK_RETRY_BUDGET;
+    let mut backoff = WAL_LOCK_RETRY_INITIAL_BACKOFF;
+    loop {
+        match open() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_wal_writer_lock_held(&error) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(anyhow::anyhow!(
+                        "Failed to {what}: WAL writer lock still held after {:?}: {error}",
+                        WAL_LOCK_RETRY_BUDGET
+                    ));
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(WAL_LOCK_RETRY_MAX_BACKOFF);
+            }
+            Err(error) => return Err(anyhow::anyhow!("Failed to {what}: {error}")),
+        }
+    }
+}
+
 /// A high-level wrapper around SeleneDB's graph database.
 ///
 /// `GraphDb` manages a `SharedGraph` instance with optional WAL-based persistence.
@@ -88,19 +147,22 @@ impl GraphDb {
     ///
     /// The WAL file will be created at `wal_path`. If a WAL already exists at
     /// that path, it will be recovered on open.
+    ///
+    /// The WAL writer lock is retried for a short while when it is still held
+    /// by a just-exiting owner (see [`with_wal_lock_retry`]); a WAL that stays
+    /// locked is still an error.
     pub fn new_with_wal(wal_path: impl AsRef<Path>) -> Result<Self> {
         let graph_id = GraphId::new(1);
-        let config = WalConfig::default();
-        let shared = SharedGraph::builder(graph_id)
-            .with_wal(wal_path.as_ref(), config)
-            .map_err(|e| anyhow::anyhow!("Failed to create WAL-backed graph: {}", e))?;
+        let wal_path = wal_path.as_ref();
+        let builder = with_wal_lock_retry("create WAL-backed graph", || {
+            SharedGraph::builder(graph_id).with_wal(wal_path, WalConfig::default())
+        })?;
+        let shared = builder
+            .build()
+            .map_err(|e| anyhow::anyhow!("Failed to build shared graph: {}", e))?;
 
         Ok(Self {
-            shared: Arc::new(
-                shared
-                    .build()
-                    .map_err(|e| anyhow::anyhow!("Failed to build shared graph: {}", e))?,
-            ),
+            shared: Arc::new(shared),
             graph_id,
         })
     }
@@ -578,9 +640,15 @@ impl GraphDb {
     // ─── Persistence (Snapshots + Recovery) ────────────────────────────
 
     /// Recover a graph database from a persistence directory.
+    ///
+    /// Recovery replays the WAL and reopens it as the live writer, so it needs
+    /// the WAL writer lock. A lock that is still being released by a previous
+    /// instance is retried for a short while (see [`with_wal_lock_retry`]); a
+    /// retry replays the log again, so a contended recovery costs at most a
+    /// handful of replays, and a live second writer still ends in an error.
     pub fn recover(dir: impl AsRef<Path>, graph_id: GraphId) -> Result<Self> {
-        let shared = SharedGraph::recover(dir.as_ref(), graph_id)
-            .map_err(|e| anyhow::anyhow!("Failed to recover graph: {}", e))?;
+        let dir = dir.as_ref();
+        let shared = with_wal_lock_retry("recover graph", || SharedGraph::recover(dir, graph_id))?;
 
         Ok(Self {
             shared: Arc::new(shared),
@@ -1223,7 +1291,7 @@ mod tests {
         // Run 2: recover cleanly (no WAL/snapshot epoch hard-fail), add a node,
         // checkpoint again.
         {
-            let db = GraphDb::recover(&dir, graph_id).expect("recover should not hard-fail");
+            let db = GraphDb::recover(&dir, graph_id).expect("Failed to recover graph");
             assert_eq!(db.node_count(), 1, "node from run 1 survives");
             db.create_node(
                 vec!["Ckpt".to_string()],
@@ -1236,10 +1304,104 @@ mod tests {
 
         // Run 3: both nodes survive the crash.
         {
-            let db = GraphDb::recover(&dir, graph_id).expect("recover should not hard-fail");
+            let db = GraphDb::recover(&dir, graph_id).expect("Failed to recover graph");
             assert_eq!(db.node_count(), 2, "both nodes survive the crash");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Prepare a directory holding a WAL plus snapshot for a single node.
+    fn wal_dir_with_one_node(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("spire_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("Failed to create temp dir");
+        let db = GraphDb::new_with_wal(dir.join("wal.log")).expect("Failed to create WAL graph");
+        db.create_node(
+            vec!["Ckpt".to_string()],
+            vec![("name".to_string(), Value::String(to_db_string("locked")))],
+        )
+        .unwrap();
+        db.checkpoint(&dir, true).expect("checkpoint failed");
+        drop(db);
+        dir
+    }
+
+    /// Take the WAL writer lock, waiting for an owner that is still releasing.
+    fn lock_wal(path: &Path) -> std::fs::File {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .expect("Failed to open WAL");
+            match file.try_lock() {
+                Ok(()) => return file,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("Failed to lock WAL: {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_recover_waits_out_a_wal_lock_that_is_still_being_released() {
+        // The WAL writer lock can outlive the writer that owned it by a few
+        // milliseconds (see `with_wal_lock_retry`). Recovery must wait for it
+        // instead of reporting a spurious failure, which is what a restart
+        // right after a previous instance would otherwise hit.
+        let dir = wal_dir_with_one_node("ckpt_retry");
+        let graph_id = GraphId::new(1);
+        let held = lock_wal(&dir.join("wal.log"));
+
+        let release_after = Duration::from_millis(50);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(release_after);
+            drop(held);
+        });
+
+        let started = Instant::now();
+        let db = GraphDb::recover(&dir, graph_id).expect("Recover should wait for the WAL lock");
+        let waited = started.elapsed();
+        holder.join().expect("lock holder thread panicked");
+
+        assert_eq!(db.node_count(), 1, "node survives the recovery");
+        assert!(
+            waited >= release_after / 2,
+            "recover returned after {waited:?}, before the lock was released"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_gives_up_when_the_wal_lock_stays_held() {
+        // A lock that is genuinely held must still be an error, not an
+        // indefinitely blocking open.
+        let dir = wal_dir_with_one_node("ckpt_locked");
+        let graph_id = GraphId::new(1);
+        let held = lock_wal(&dir.join("wal.log"));
+
+        let started = Instant::now();
+        let error = match GraphDb::recover(&dir, graph_id) {
+            Ok(_) => panic!("recover must fail while the WAL lock stays held"),
+            Err(error) => error,
+        };
+        let waited = started.elapsed();
+        drop(held);
+
+        let message = format!("{error}");
+        assert!(
+            message.contains("WAL writer lock still held"),
+            "expected a lock-held error, got: {message}"
+        );
+        assert!(
+            waited >= WAL_LOCK_RETRY_BUDGET,
+            "recover gave up after {waited:?}, before the {:?} retry budget",
+            WAL_LOCK_RETRY_BUDGET
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
