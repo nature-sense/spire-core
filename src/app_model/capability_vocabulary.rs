@@ -555,6 +555,54 @@ pub fn categorized_paths() -> Vec<(String, Vec<String>)> {
     groups.into_iter().collect()
 }
 
+/// Every capability path with its **shape**, in the shorthand the vocabulary is written in —
+/// `("io.usb", "{ ports: int, role: enum[host, device, otg] }")`.
+///
+/// This is what a capture prompt hands the model so it writes a name *and* a shape the validator
+/// accepts, rather than inventing one and learning about the refusal a round later. Built from
+/// [`capability_paths`] over the same embedded vocabulary as [`unknown_names`] and
+/// [`malformed_capabilities`], so the catalogue and the checks cannot disagree.
+pub fn capability_catalog() -> Vec<(String, String)> {
+    let categories = &vocabulary()["categories"];
+    capability_paths(categories)
+        .into_iter()
+        .map(|path| {
+            let mut node = categories;
+            for part in path.split('.') {
+                node = &node[part];
+            }
+            (path, render_shape(node))
+        })
+        .collect()
+}
+
+/// A shape node as the shorthand the vocabulary is written in: `str`/`int`/`enum[...]` stay as they
+/// are, a list is `[T]`, a nested block is `{ key: T, ... }`, and the `{ str: T }` map notation is
+/// spelled `{ <name>: T }` so it reads as "any key, this value type".
+fn render_shape(value: &Value) -> String {
+    match value {
+        Value::Object(map) if map.is_empty() => "{}".to_string(),
+        Value::Object(map) if map.len() == 1 && map.contains_key("str") => {
+            format!("{{ <name>: {} }}", render_shape(&map["str"]))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let inner: Vec<String> = entries
+                .into_iter()
+                .map(|(key, spec)| format!("{key}: {}", render_shape(spec)))
+                .collect();
+            format!("{{ {} }}", inner.join(", "))
+        }
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(render_shape).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Value::String(spec) => spec.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// The device roles in a `devices:` block the vocabulary does not know, as `name (role …)` — a
 /// device claiming to *be* a capability nobody named.
 ///
@@ -576,6 +624,228 @@ pub fn unknown_device_roles(tree: &Value) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// The capability values in `tree` whose **shape** the vocabulary refuses: a stated property of the
+/// wrong type, a property the shape does not name, or a bare value where a mapping belongs.
+///
+/// The other half of "strict on shape" beside [`unknown_names`]: that function refuses a *name* the
+/// vocabulary does not know, this one refuses a *value* the name does not take. The walk follows the
+/// **vocabulary** tree, so a name it does not know is left to [`unknown_names`] rather than reported
+/// twice.
+///
+/// Properties are optional — absence is omission — so only a property that *is* stated can be wrong.
+/// The two realization keys (`via: <chip>`, `firmware: <what runs>`) may ride on any capability: they
+/// say which chip realizes it, not what the capability is.
+///
+/// `tree` is a `capabilities:` or a `realized:` block — the same shape, which is what lets a chip and
+/// a board be checked by one function.
+pub fn malformed_capabilities(tree: &Value) -> Vec<String> {
+    if tree.as_object().is_none() {
+        return vec!["(not a mapping)".to_string()];
+    }
+    let vocab = vocabulary();
+    let mut out = Vec::new();
+    validate_level(tree, &vocab["categories"], "", &mut out);
+    out.sort();
+    out
+}
+
+/// Walk a declared block beside the vocabulary tree, one level at a time.
+///
+/// At the top the level is the **category** level; below a name the vocabulary marks as a
+/// **grouping** ([`is_grouping`]) it is the name level again (`radio.ieee802154` → `zigbee`); below a
+/// leaf it is the shape, which [`validate_leaf`] checks. A name the vocabulary does not know is
+/// skipped: refusing it is [`unknown_names`]' job.
+fn validate_level(declared: &Value, vocab: &Value, prefix: &str, out: &mut Vec<String>) {
+    let Some(declared) = declared.as_object() else {
+        if !prefix.is_empty() {
+            out.push(format!("{prefix}: must be a mapping"));
+        }
+        return;
+    };
+    let Some(vocab) = vocab.as_object() else {
+        return;
+    };
+    for (name, child) in declared {
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let Some(vocab_child) = vocab.get(name) else {
+            continue;
+        };
+        if is_grouping(vocab_child) {
+            validate_level(child, vocab_child, &path, out);
+        } else {
+            validate_leaf(&path, vocab_child, child, out);
+        }
+    }
+}
+
+/// A mapping whose children are all mappings is a **path segment** — `radio.ieee802154` and
+/// `media.video` are segments, and their children are the capabilities. The same test
+/// [`capability_paths`] uses, so the two walks agree on what a capability is.
+fn is_grouping(node: &Value) -> bool {
+    node.as_object()
+        .is_some_and(|map| !map.is_empty() && map.values().all(Value::is_object))
+}
+
+/// One declared capability against its vocabulary shape. The value has to be a mapping — a
+/// capability is presence *with its details*, never a bare boolean — and every property it states
+/// has to be one the shape names, with the shape's type. `via`/`firmware` are allowed on any
+/// capability and are checked as strings.
+fn validate_leaf(path: &str, shape: &Value, value: &Value, out: &mut Vec<String>) {
+    let Some(properties) = value.as_object() else {
+        out.push(format!(
+            "{path}: a capability is a mapping, not {}",
+            shape_type_name(value)
+        ));
+        return;
+    };
+    let mut stated = serde_json::Map::new();
+    for (key, val) in properties {
+        if key == "via" || key == "firmware" {
+            if !val.is_string() {
+                out.push(format!("{path}.{key}: must be a string"));
+            }
+        } else {
+            stated.insert(key.clone(), val.clone());
+        }
+    }
+    validate_properties(path, shape, &stated, out);
+}
+
+/// Stated properties against a shape node: `{}` takes none, `{ str: T }` takes any key with value
+/// type `T`, and a set of named fields takes those fields, each of its type.
+fn validate_properties(
+    at: &str,
+    shape: &Value,
+    properties: &serde_json::Map<String, Value>,
+    out: &mut Vec<String>,
+) {
+    let Some(fields) = shape.as_object() else {
+        return;
+    };
+    if fields.is_empty() {
+        if let Some(first) = properties.keys().next() {
+            out.push(format!(
+                "{at}: takes no properties, found `{first}` (write `{at}: {{}}`)"
+            ));
+        }
+        return;
+    }
+    if fields.len() == 1 && fields.contains_key("str") {
+        let value_type = &fields["str"];
+        for (key, val) in properties {
+            validate_type(value_type, val, &format!("{at}.{key}"), out);
+        }
+        return;
+    }
+    for (key, val) in properties {
+        match fields.get(key) {
+            Some(spec) => validate_type(spec, val, &format!("{at}.{key}"), out),
+            None => {
+                let mut allowed: Vec<&str> = fields.keys().map(String::as_str).collect();
+                allowed.sort();
+                out.push(format!(
+                    "{at}: unknown property `{key}` (allowed: {})",
+                    allowed.join(", ")
+                ));
+            }
+        }
+    }
+}
+
+/// A value against one shape spec — a scalar type (`str`, `int`, `bool`, `float`), an `enum[...]`, a
+/// list (`[T]`), or a nested block.
+fn validate_type(spec: &Value, value: &Value, at: &str, out: &mut Vec<String>) {
+    match spec {
+        Value::String(spec) => validate_scalar(spec, value, at, out),
+        Value::Array(items) => {
+            let Some(inner) = items.first() else {
+                return;
+            };
+            let Some(list) = value.as_array() else {
+                out.push(format!("{at}: expected a list"));
+                return;
+            };
+            for (index, item) in list.iter().enumerate() {
+                validate_type(inner, item, &format!("{at}[{index}]"), out);
+            }
+        }
+        Value::Object(_) => {
+            let Some(properties) = value.as_object() else {
+                out.push(format!("{at}: expected a mapping"));
+                return;
+            };
+            validate_properties(at, spec, properties, out);
+        }
+        _ => {}
+    }
+}
+
+/// A scalar type name or an `enum[a, b, c]` — the whole leaf end of the grammar.
+fn validate_scalar(spec: &str, value: &Value, at: &str, out: &mut Vec<String>) {
+    match spec {
+        "str" => {
+            if !value.is_string() {
+                out.push(format!("{at}: expected a string"));
+            }
+        }
+        "int" => {
+            if value.as_i64().is_none() && value.as_u64().is_none() {
+                out.push(format!("{at}: expected an integer"));
+            }
+        }
+        "bool" => {
+            if !value.is_boolean() {
+                out.push(format!("{at}: expected a bool"));
+            }
+        }
+        "float" => {
+            if !value.is_number() {
+                out.push(format!("{at}: expected a number"));
+            }
+        }
+        other => {
+            let Some(options) = enum_options(other) else {
+                return;
+            };
+            match value.as_str() {
+                Some(chosen) if options.iter().any(|option| option == chosen) => {}
+                Some(chosen) => out.push(format!(
+                    "{at}: `{chosen}` is not one of {}",
+                    options.join(", ")
+                )),
+                None => out.push(format!("{at}: expected one of {}", options.join(", "))),
+            }
+        }
+    }
+}
+
+/// The options of an `enum[a, b, c]` spec, or `None` for any other spelling (a type name).
+fn enum_options(spec: &str) -> Option<Vec<String>> {
+    let inner = spec.strip_prefix("enum[")?.strip_suffix(']')?;
+    Some(
+        inner
+            .split(',')
+            .map(|option| option.trim().to_string())
+            .collect(),
+    )
+}
+
+/// What a declared value is, for the refusal that says a capability must be a mapping.
+fn shape_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a bool",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "a mapping",
+    }
 }
 
 #[cfg(test)]
@@ -1081,5 +1351,145 @@ mod catalogue_tests {
             .expect("sensing is a category");
         assert!(sensing.1.iter().any(|p| p == "sensing.light"));
         assert!(sensing.1.iter().any(|p| p == "sensing.proximity"));
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    /// The shape rule the whole vocabulary is written around: `io.usb` takes `ports`/`role`, so
+    /// `{ device: true }` — the shape the board-capture model invented — is refused, and the refusal
+    /// names the properties that *are* allowed.
+    #[test]
+    fn a_property_the_shape_does_not_name_is_refused() {
+        let block = serde_json::json!({ "io": { "usb": { "device": true } } });
+        let refusals = malformed_capabilities(&block);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            refusals[0].contains("io.usb: unknown property `device`"),
+            "the refusal names the refused property: {refusals:?}"
+        );
+        assert!(
+            refusals[0].contains("role"),
+            "the refusal names the allowed properties: {refusals:?}"
+        );
+    }
+
+    /// A property of the wrong type is refused — `version: "5"` is not `version: 5`.
+    #[test]
+    fn a_property_of_the_wrong_type_is_refused() {
+        let block = serde_json::json!({ "radio": { "bluetooth": { "version": "5" } } });
+        assert_eq!(
+            malformed_capabilities(&block),
+            vec!["radio.bluetooth.version: expected an integer"]
+        );
+    }
+
+    /// An `enum[...]` is closed: a value outside its spellings is refused, and the refusal lists
+    /// them so the next round can choose one.
+    #[test]
+    fn an_enum_value_outside_its_options_is_refused() {
+        let block = serde_json::json!({ "io": { "usb": { "role": "gadget" } } });
+        let refusals = malformed_capabilities(&block);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            refusals[0].contains("`gadget` is not one of host, device, otg"),
+            "{refusals:?}"
+        );
+    }
+
+    /// A capability is never a bare value: `radio.wifi: true` is refused, because presence has to
+    /// carry its details and a bare boolean cannot say *what* is present.
+    #[test]
+    fn a_bare_value_where_a_mapping_belongs_is_refused() {
+        let block = serde_json::json!({ "radio": { "wifi": true } });
+        assert_eq!(
+            malformed_capabilities(&block),
+            vec!["radio.wifi: a capability is a mapping, not a bool"]
+        );
+    }
+
+    /// Every shape the shipped catalogue actually writes validates — the reference the validator has
+    /// to be true to. `{}` is a capability with no properties, `via:` rides on any of them, and a
+    /// nested map-valued property (`tops`) and a list (`bands`) are properties of the shape.
+    #[test]
+    fn the_catalogue_shapes_validate() {
+        let board = serde_json::json!({
+            "media": {
+                "display": { "interface": "spi" },
+                "camera": { "interface": "parallel" },
+                "audio": { "in": true, "out": true }
+            },
+            "sensing": { "imu": {} },
+            "io": {
+                "usb": { "ports": 1, "role": "otg" },
+                "ethernet": { "phy": "IP101GRI", "speed": "100m" },
+                "buses": { "i2c": 1, "spi": 1, "uart": 1 }
+            },
+            "storage": { "sd": { "interface": "spi" }, "nvram": {} },
+            "power": { "battery": { "charger": true } },
+            "timekeeping": { "rtc": { "via": "esp32p4", "source": "rc", "backup": true } }
+        });
+        assert_eq!(malformed_capabilities(&board), Vec::<String>::new());
+
+        let chip = serde_json::json!({
+            "radio": {
+                "wifi": { "standard": "802.11bgn", "bands": ["2.4g"] },
+                "bluetooth": { "version": 5, "le": true },
+                "ieee802154": { "zigbee": {}, "thread": {}, "matter": { "over": ["thread"] } }
+            },
+            "compute": {
+                "ml": {
+                    "accelerator": { "kind": "npu", "tops": { "int8": 8.0 } },
+                    "runtime": "esp-dl",
+                    "imports": ["onnx"]
+                }
+            }
+        });
+        assert_eq!(malformed_capabilities(&chip), Vec::<String>::new());
+    }
+
+    /// An unknown **name** is not a shape refusal: [`unknown_names`] owns it, and the two checks
+    /// must not report the same line twice.
+    #[test]
+    fn an_unknown_name_is_left_to_unknown_names() {
+        let block = serde_json::json!({ "radio": { "wiffi": { "anything": "goes" } } });
+        assert_eq!(malformed_capabilities(&block), Vec::<String>::new());
+        assert_eq!(unknown_names(&block), vec!["radio.wiffi"]);
+    }
+
+    /// The catalogue the prompt hands the model: every path with its shape, so it can write
+    /// `io.usb: { role: device }` rather than inventing `{ device: true }`. Every offered path is one
+    /// the validator accepts, or a prompt would be teaching a refusal.
+    #[test]
+    fn the_catalogue_carries_each_paths_shape() {
+        let catalogue = capability_catalog();
+        let shape = |path: &str| {
+            catalogue
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_else(|| panic!("{path} is in the catalogue"))
+        };
+        assert_eq!(
+            shape("io.usb"),
+            "{ ports: int, role: enum[host, device, otg] }"
+        );
+        assert_eq!(shape("radio.wifi"), "{ bands: [str], standard: str }");
+        assert_eq!(shape("radio.ieee802154.zigbee"), "{}");
+        // `ml` is the capability; `accelerator` is a *property* of it, and its nested `tops` map is
+        // rendered in the `{ <name>: T }` notation.
+        let ml = shape("compute.ml");
+        assert!(
+            ml.contains(
+                "accelerator: { kind: enum[npu, vector-coprocessor, gpu], tops: { <name>: float } }"
+            ),
+            "{ml}"
+        );
+        assert!(ml.contains("runtime: enum["), "{ml}");
+        for (path, _) in &catalogue {
+            assert!(is_known_path(path), "`{path}` is offered and must be known");
+        }
     }
 }
