@@ -10,7 +10,10 @@
 #     precision, a bare string where a mapping belongs.
 #   * **Open on vocabulary.** A new name under a category is legal. This file records the ones
 #     that exist so an *unknown* name can be refused; adding a capability is appending a line
-#     here, never a change to the loader.
+#     here, never a change to the loader. An overlay in the application's config directory
+#     (`capabilities.yaml`, installed by `capability_vocabulary::install`) may add a name, an
+#     `enum[...]` option or a category to this one at runtime — and can never remove or re-shape
+#     what is written here, because this file is the floor.
 #
 # Where a capability is written:
 #   * a **chip** declares what its silicon can do                     (`capabilities:`)

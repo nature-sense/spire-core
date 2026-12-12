@@ -352,6 +352,29 @@ items remain the divergent `examples`/`validate`, the esp32-only compose leg, an
 
 
 
+**Phase 3 progress (landed & verified) — the vocabulary takes a runtime overlay:**
+`app_model::capability_vocabulary` gained the additive half its file header promised. `merged(base,
+additions)` is the rule as a **pure** function of two trees: an overlay may add a category, add a name
+under a category, and widen an `enum[...]` option on a name it has — and may not retype a property, add
+a property to a known shape, or remove anything, because absence is omission rather than instruction, so
+"forget this" has no spelling. `install(additions)` parses, merges and publishes the result behind a
+`RwLock<Option<Value>>`, whole or not at all (a refusal returns the paths and leaves the floor standing);
+an empty document is how the embedded grammar is restored. `embedded()` caches the parse in a
+`OnceLock` and `vocabulary()` — the one reader every other helper goes through — now clones that or the
+installed tree, so `is_known_path` no longer re-parses the yaml once per device role. Embedded stays the
+floor, so the skew this module was bought to prevent is still impossible: a file written against an
+older release can only ask for *more* than the running binary knows, never for less. The 28 existing
+tests are untouched. **Verified:** `spire-core` `cargo test` every target EXIT 0 (lib 179 passed, 2
+ignored; the new `tests/capability_overlay_tests.rs` 2 passed; doc-tests 0), `cargo clippy --lib
+--tests` EXIT 0 with no lint on a new line, `rustfmt --check` clean. Measured, not assumed: the two
+`install` tests are a test binary of their own because `install` writes a process-global and
+`the_catalogue_carries_each_paths_shape` reads a catalogue and then `is_known_path` on every path in it
+— as lib unit tests, an install landing between those reads made one test see two grammars. The merge
+rule stays a unit test because `merged` is pure. Both apps' `capability_vocabulary.rs` shims gain the
+three functions for free (they glob re-export the module).
+
+
+
 ## Phase 4 — Derive the Swift authoring model from the shared schema
 
 - Emit **JSON Schema** from the `app_model` serde types (`schemars` or a build

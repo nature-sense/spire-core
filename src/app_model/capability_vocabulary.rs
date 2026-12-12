@@ -11,18 +11,272 @@
 //!     silent absence: the difference between *new* and *misspelled* is that someone added the former
 //!     to this file.
 //!
-//! The vocabulary is **embedded**, not read from a path — it ships with the code it validates, so the
-//! file and the loader can never be different versions.
+//! The vocabulary **ships embedded**, and an overlay may be **installed** over it while the app is
+//! running — see [`install`]. Embedded is the floor: a file a person writes can add a name, an
+//! `enum[...]` option or a whole category, and can never remove or re-shape anything the binary
+//! already validates against. So the skew this module was bought to prevent still cannot happen — a
+//! file written against an older release can only ask for *more* than the running binary knows,
+//! never for less.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::sync::{OnceLock, RwLock};
 
 /// The vocabulary, compiled in. The path is relative to this file: the yaml sits beside it in
-/// `app_model/`, so the data and the loader travel together.
-const VOCABULARY: &str = include_str!("capabilities.yaml");
+/// `app_model/`, so the data and the loader travel together. An overlay may be layered over it, and
+/// may only ever add to it.
+const EMBEDDED: &str = include_str!("capabilities.yaml");
 
-/// The vocabulary, parsed — `categories: { radio: { wifi: {…}, … }, … }`.
+/// The embedded vocabulary, parsed once — a [`OnceLock`] rather than a parse per reader.
+static EMBEDDED_TREE: OnceLock<Value> = OnceLock::new();
+
+/// The vocabulary installed over the embedded one, if any. `None` before any [`install`] and after
+/// an install of an empty document, which is how the embedded grammar is restored.
+static INSTALLED: RwLock<Option<Value>> = RwLock::new(None);
+
+/// The embedded vocabulary, parsed — `categories: { radio: { wifi: {…}, … }, … }`.
+fn embedded() -> &'static Value {
+    EMBEDDED_TREE
+        .get_or_init(|| serde_yaml::from_str(EMBEDDED).expect("the embedded vocabulary parses"))
+}
+
+/// The vocabulary in force — the embedded one, or the tree [`install`] accepted.
+///
+/// The one reader every other function in the module goes through, and the reason it hands back a
+/// parsed tree rather than parsing on every call: `is_known_path` runs once per device role a board
+/// states, and the document is not small.
 fn vocabulary() -> Value {
-    serde_yaml::from_str(VOCABULARY).expect("the embedded vocabulary parses")
+    match INSTALLED
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        Some(installed) => installed.clone(),
+        None => embedded().clone(),
+    }
+}
+
+/// `vocabulary` with `additions` layered over it — **pure**, so the merge rule is a function of two
+/// values rather than of a process-global, and a refusal is a return rather than a log line.
+///
+/// One-directional, which is the whole rule. The overlay may add a **category**, add a **name** under
+/// a category the grammar has, and **widen an `enum[...]`** on a name it has — a new option is a new
+/// spelling of a thing already named. It may not retype a property, add a property to a known shape,
+/// or take anything away: absence is omission rather than instruction, so "forget this name" is not
+/// expressible. A document that tries is refused **whole**, with the path and the property named,
+/// because a half-applied grammar is a grammar nobody wrote.
+///
+/// ```text
+/// categories:
+///   sensing:
+///     pressure: { unit: "enum[kpa, hpa]" }   # a name the grammar does not have, with its shape
+/// ```
+pub fn merged(vocabulary: &Value, additions: &Value) -> Result<Value, Vec<String>> {
+    let Some(additions) = additions.as_object() else {
+        return if additions.is_null() {
+            // An empty document is an empty overlay — the grammar, not an empty grammar.
+            Ok(vocabulary.clone())
+        } else {
+            Err(vec![
+                "(not a mapping: an overlay is a `categories:` document)".to_string(),
+            ])
+        };
+    };
+    let mut refusals: Vec<String> = additions
+        .keys()
+        .filter(|key| key.as_str() != "categories")
+        .map(|key| format!("{key}: not a key of an overlay (only `categories:` is)"))
+        .collect();
+    let mut layered = vocabulary.clone();
+    let Some(base) = layered.get_mut("categories").and_then(Value::as_object_mut) else {
+        return Err(vec!["(the vocabulary has no `categories:`)".to_string()]);
+    };
+    if let Some(categories) = additions.get("categories").and_then(Value::as_object) {
+        for (category, names) in categories {
+            let Some(names) = names.as_object() else {
+                refusals.push(format!("{category}: a category is a mapping of names"));
+                continue;
+            };
+            match base.get_mut(category) {
+                None => {
+                    base.insert(
+                        category.clone(),
+                        merge_names(&Value::Object(Map::new()), names, category, &mut refusals),
+                    );
+                }
+                Some(existing) => {
+                    let merged_category = merge_names(existing, names, category, &mut refusals);
+                    *existing = merged_category;
+                }
+            }
+        }
+    }
+    if refusals.is_empty() {
+        Ok(layered)
+    } else {
+        refusals.sort();
+        Err(refusals)
+    }
+}
+
+/// Install an overlay for this process, **all-or-nothing**: an `Err` carries the refused paths and
+/// leaves the vocabulary exactly as it was.
+///
+/// `additions` is the yaml document a person wrote — the same file, the same shorthand. An empty
+/// document installs **nothing**, which is also how the embedded grammar is restored: the overlay is
+/// a file that may be deleted, so "gone" has to mean "gone" rather than "last time's names".
+pub fn install(additions: &str) -> Result<(), Vec<String>> {
+    let additions: Value =
+        serde_yaml::from_str(additions).map_err(|err| vec![format!("(not a document: {err})")])?;
+    let tree = merged(embedded(), &additions)?;
+    let installed = if additions.is_null() {
+        None
+    } else {
+        Some(tree)
+    };
+    *INSTALLED
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = installed;
+    Ok(())
+}
+
+/// A level of **names** — a category's capabilities, or the capabilities under a grouping — merged
+/// one name at a time: a name the grammar does not have is added as written, and a name it does have
+/// is checked against what it already says.
+fn merge_names(
+    base: &Value,
+    additions: &Map<String, Value>,
+    prefix: &str,
+    out: &mut Vec<String>,
+) -> Value {
+    let mut merged = base.as_object().cloned().unwrap_or_default();
+    for (name, node) in additions {
+        let path = format!("{prefix}.{name}");
+        // A capability is presence *with its details* — the same rule the validator applies, so a
+        // bare value cannot slip into the grammar and then be unrepresentable in a board.
+        if !node.is_object() {
+            out.push(format!(
+                "{path}: a capability is a mapping, not {}",
+                shape_type_name(node)
+            ));
+            continue;
+        }
+        match merged.get(name) {
+            None => {
+                merged.insert(name.clone(), node.clone());
+            }
+            Some(existing) => {
+                let existing = existing.clone();
+                let capability = merge_capability(&existing, node, &path, out);
+                merged.insert(name.clone(), capability);
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
+/// One known name against the overlay's statement of it: a **grouping** merges name by name, a
+/// **shape** merges property by property, and a name that is one in the grammar and the other in the
+/// file is refused — a capability cannot become a category, or a category a capability.
+fn merge_capability(base: &Value, additions: &Value, path: &str, out: &mut Vec<String>) -> Value {
+    let (base_grouping, added_grouping) = (is_grouping(base), is_grouping(additions));
+    if base_grouping != added_grouping {
+        out.push(format!(
+            "{path}: the grammar has {}, this file has {}",
+            if base_grouping {
+                "a grouping of names"
+            } else {
+                "a shape"
+            },
+            if added_grouping {
+                "a grouping of names"
+            } else {
+                "a shape"
+            }
+        ));
+        return base.clone();
+    }
+    if base_grouping {
+        let empty = Map::new();
+        let names = additions.as_object().unwrap_or(&empty);
+        return merge_names(base, names, path, out);
+    }
+    merge_shape(base, additions, path, out)
+}
+
+/// A shape node against the overlay's statement of it: the same node, or a refusal pushed onto `out`
+/// and the grammar's node left as it was. `{ <name>: T }` recurses on the *value* type, a block
+/// compares property by property, and everything else is a scalar spec ([`merge_scalar`]).
+fn merge_shape(base: &Value, additions: &Value, path: &str, out: &mut Vec<String>) -> Value {
+    let (Some(base_map), Some(added_map)) = (base.as_object(), additions.as_object()) else {
+        return merge_scalar(base, additions, path, out);
+    };
+    if is_map_notation(base_map) && is_map_notation(added_map) {
+        let value = merge_shape(
+            &base_map["str"],
+            &added_map["str"],
+            &format!("{path}.<name>"),
+            out,
+        );
+        let mut node = Map::new();
+        node.insert("str".to_string(), value);
+        return Value::Object(node);
+    }
+    let mut merged = base_map.clone();
+    for (property, spec) in added_map {
+        let at = format!("{path}.{property}");
+        match merged.get(property) {
+            None => out.push(format!(
+                "{path}: unknown property `{property}` (the grammar's shape does not name it)"
+            )),
+            Some(existing) => {
+                let existing = existing.clone();
+                let agreed = merge_shape(&existing, spec, &at, out);
+                merged.insert(property.clone(), agreed);
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
+/// The leaves of the grammar: `str`, `int`, `bool`, `float`, a list, or an `enum[...]`. Equal specs
+/// agree, and an `enum[...]` is **widened** — an option is a *name*, and a new spelling of a thing
+/// already named is the one thing an overlay may add to a shape the grammar has. Anything else is a
+/// change of shape rather than an addition to it, and is refused.
+fn merge_scalar(base: &Value, additions: &Value, path: &str, out: &mut Vec<String>) -> Value {
+    if let (Some(options), Some(more)) = (
+        base.as_str().and_then(enum_options),
+        additions.as_str().and_then(enum_options),
+    ) {
+        let mut widened = options;
+        for option in more {
+            if !widened.contains(&option) {
+                widened.push(option);
+            }
+        }
+        return Value::String(render_enum(&widened));
+    }
+    if base == additions {
+        return base.clone();
+    }
+    out.push(format!(
+        "{path}: the grammar has `{}`, this file has `{}`",
+        render_shape(base),
+        render_shape(additions)
+    ));
+    base.clone()
+}
+
+/// The options written back, in the order they were read — the grammar's first, then what the
+/// overlay added, so the served order stays the one a person's file was written against.
+fn render_enum(options: &[String]) -> String {
+    format!("enum[{}]", options.join(", "))
+}
+
+/// The `{ <name>: T }` notation: one key named `str`, meaning "any key, this value type". One
+/// definition, used by [`render_shape`], [`validate_properties`] and the merge, so the notation
+/// cannot come to mean two things.
+fn is_map_notation(map: &Map<String, Value>) -> bool {
+    map.len() == 1 && map.contains_key("str")
 }
 
 /// Every category, and the names directly beneath it, both sorted.
@@ -582,7 +836,7 @@ pub fn capability_catalog() -> Vec<(String, String)> {
 fn render_shape(value: &Value) -> String {
     match value {
         Value::Object(map) if map.is_empty() => "{}".to_string(),
-        Value::Object(map) if map.len() == 1 && map.contains_key("str") => {
+        Value::Object(map) if is_map_notation(map) => {
             format!("{{ <name>: {} }}", render_shape(&map["str"]))
         }
         Value::Object(map) => {
@@ -704,7 +958,7 @@ fn validate_leaf(path: &str, shape: &Value, value: &Value, out: &mut Vec<String>
         ));
         return;
     };
-    let mut stated = serde_json::Map::new();
+    let mut stated = Map::new();
     for (key, val) in properties {
         if key == "via" || key == "firmware" {
             if !val.is_string() {
@@ -722,7 +976,7 @@ fn validate_leaf(path: &str, shape: &Value, value: &Value, out: &mut Vec<String>
 fn validate_properties(
     at: &str,
     shape: &Value,
-    properties: &serde_json::Map<String, Value>,
+    properties: &Map<String, Value>,
     out: &mut Vec<String>,
 ) {
     let Some(fields) = shape.as_object() else {
@@ -736,7 +990,7 @@ fn validate_properties(
         }
         return;
     }
-    if fields.len() == 1 && fields.contains_key("str") {
+    if is_map_notation(fields) {
         let value_type = &fields["str"];
         for (key, val) in properties {
             validate_type(value_type, val, &format!("{at}.{key}"), out);
@@ -1025,7 +1279,7 @@ mod device_tests {
 /// Keys with nothing in them are omitted, so an entry that declares nothing produces nothing — and
 /// a caller can tell that from `null` without inspecting four empty containers.
 pub fn seeder_input(blocks: &Value) -> Value {
-    let mut out = serde_json::Map::new();
+    let mut out = Map::new();
     let mut names: Vec<String> = Vec::new();
 
     // A chip's `capabilities:` is a **`provides`** list — the silicon's own values for each
@@ -1491,5 +1745,142 @@ mod shape_tests {
         for (path, _) in &catalogue {
             assert!(is_known_path(path), "`{path}` is offered and must be known");
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    /// The rule table, row by row, on a grammar small enough to read: two shapes (`io.usb` with an
+    /// `enum[...]`, `io.buses` with both properties being costs), one **grouping**
+    /// (`radio.ieee802154` → `zigbee`/`thread`), and one capability that takes no properties. Written
+    /// here rather than loaded, so a row cannot start passing because the shipped vocabulary changed.
+    fn grammar() -> Value {
+        serde_json::json!({
+            "categories": {
+                "io": {
+                    "usb": { "ports": "int", "role": "enum[host, device]" },
+                    "buses": { "i2c": "int" }
+                },
+                "radio": {
+                    "ieee802154": { "zigbee": {}, "thread": {} }
+                },
+                "sensing": { "light": {} }
+            }
+        })
+    }
+
+    /// An overlay adds a category, adds a name, widens an `enum[...]` — and cannot retype a property,
+    /// cannot add one to a known shape, and cannot remove anything, because "forget this" has no
+    /// spelling here: absence is omission. An empty document is the grammar, not an empty grammar.
+    #[test]
+    fn an_overlay_adds_names_and_never_takes_one_away() {
+        let additions = serde_json::json!({
+            "categories": {
+                "io": {
+                    "usb": { "role": "enum[host, device, otg]" },
+                    "buses": { "i2c": "int" }
+                },
+                "sensing": { "pressure": { "unit": "enum[kpa, hpa]" } },
+                "power": { "battery": { "charger": "bool" } },
+                "radio": { "ieee802154": { "matter": { "over": "[str]" } } }
+            }
+        });
+        let layered = merged(&grammar(), &additions).expect("every row here is additive");
+
+        // A category the grammar does not have, with everything under it.
+        assert_eq!(layered["categories"]["power"]["battery"]["charger"], "bool");
+        // A name under a category it does have, with its shape.
+        assert_eq!(
+            layered["categories"]["sensing"]["pressure"]["unit"],
+            "enum[kpa, hpa]"
+        );
+        // An `enum[...]` widened: the grammar's options first, then the one the file adds.
+        assert_eq!(
+            layered["categories"]["io"]["usb"]["role"],
+            "enum[host, device, otg]"
+        );
+        // Nothing subtracted: a name the file restates unchanged, and one it never mentions.
+        assert_eq!(layered["categories"]["io"]["buses"]["i2c"], "int");
+        assert_eq!(
+            layered["categories"]["sensing"]["light"],
+            serde_json::json!({})
+        );
+        // A **grouping** merged name by name: `matter` joins the two protocols already there.
+        assert_eq!(
+            layered["categories"]["radio"]["ieee802154"]["matter"]["over"],
+            "[str]"
+        );
+        assert_eq!(
+            layered["categories"]["radio"]["ieee802154"]["zigbee"],
+            serde_json::json!({})
+        );
+
+        // The added names are *names* — the same walk a board's roles are resolved through. `io.buses`
+        // is, and `io.buses.i2c` is not: `i2c` is a property of the shape.
+        let paths = capability_paths(&layered["categories"]);
+        assert!(paths.iter().any(|path| path == "io.buses"), "{paths:?}");
+        assert!(
+            paths.iter().any(|path| path == "power.battery"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "radio.ieee802154.matter"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "radio.ieee802154.zigbee"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "sensing.pressure"),
+            "{paths:?}"
+        );
+
+        // A document that says nothing is no instruction: `{}`, and a category with no names.
+        assert_eq!(merged(&grammar(), &serde_json::json!({})), Ok(grammar()));
+        assert_eq!(
+            merged(
+                &grammar(),
+                &serde_json::json!({ "categories": { "sensing": {} } })
+            ),
+            Ok(grammar())
+        );
+
+        // A retype is a change of shape, and the refusal names the path and the property.
+        let retyped = serde_json::json!({ "categories": { "io": { "usb": { "ports": "str" } } } });
+        let refusals = merged(&grammar(), &retyped).expect_err("a retype is not an addition");
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(refusals[0].contains("io.usb.ports"), "{refusals:?}");
+        assert!(refusals[0].contains("`int`"), "{refusals:?}");
+
+        // A property the grammar's shape does not name is the other half of the same rule.
+        let invented = serde_json::json!({ "categories": { "io": { "usb": { "speed": "str" } } } });
+        let refusals = merged(&grammar(), &invented).expect_err("the shape takes no `speed`");
+        assert!(
+            refusals[0].contains("io.usb") && refusals[0].contains("`speed`"),
+            "{refusals:?}"
+        );
+
+        // A capability cannot become a grouping, and a `null` is not a removal — both are refused
+        // rather than read as "nothing to say", which is what makes removal unexpressible.
+        assert!(merged(
+            &grammar(),
+            &serde_json::json!({ "categories": { "io": { "buses": "str" } } })
+        )
+        .is_err());
+        assert!(merged(
+            &grammar(),
+            &serde_json::json!({ "categories": { "sensing": { "light": null } } })
+        )
+        .is_err());
+
+        // The same line from the other side: `io.usb` is a shape, so a file that states it as a block
+        // of names is refused rather than silently re-read as one.
+        let regrouped =
+            serde_json::json!({ "categories": { "io": { "usb": { "ports": { "x": "int" } } } } });
+        let refusals = merged(&grammar(), &regrouped).expect_err("usb is a shape, not a grouping");
+        assert!(refusals[0].contains("io.usb"), "{refusals:?}");
     }
 }
