@@ -135,7 +135,7 @@ async fn query_rag(
     r.await.expect("query reply").expect("query ok")
 }
 
-/// Deterministic no-network embedder for shape/count tests (the semantic
+/// Deterministic no-network embedder for dimension/count tests (the semantic
 /// tests gate on `try_real_embedder` instead).
 struct MockEmbedder;
 

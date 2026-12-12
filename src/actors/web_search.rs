@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn wikipedia_search_returns_ranked_results() {
-        // Offline parse test: feed a minimal API-shaped payload through the
+        // Offline parse test: feed a minimal API-structured payload through the
         // same extraction logic used by the live handler.
         let hits = json!([
             { "title": "Raspberry Pi", "snippet": "A <b>single-board</b> computer." },
@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn tavily_key_absent_falls_back_to_wikipedia() {
         // We can't rely on the real ~/.spire config in tests; verify the
-        // selection logic branches on presence rather than value shape.
+        // selection logic branches on presence rather than value structure.
         assert!(
             get_global_llm_config_key("tavily.api_key").is_none()
                 || get_global_llm_config_key("tavily.api_key").is_some()

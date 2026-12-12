@@ -159,7 +159,7 @@ async fn an_answer_without_text_is_refused() {
 }
 
 /// A helper that fails the way the real bridge does — one `error` object on stdout *and* a
-/// non-zero exit — keeps its words. This is the shape `spire-afm-bridge` produces when the
+/// non-zero exit — keeps its words. This is the structure `spire-afm-bridge` produces when the
 /// on-device model is not ready, so the message has to survive the exit status.
 #[cfg(unix)]
 #[tokio::test]
@@ -221,7 +221,7 @@ fn a_profile_without_a_provider_is_an_http_profile() {
 
 /// The provider survives the profile store, which is the only place a user's choice can
 /// live: a saved on-device profile reads back as one, so a restart does not quietly turn
-/// it into an HTTP profile with no key (the shape that used to be refused outright).
+/// it into an HTTP profile with no key (the structure that used to be refused outright).
 #[test]
 fn a_saved_on_device_profile_reads_back_as_on_device() {
     config_dir();

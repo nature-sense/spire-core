@@ -4,7 +4,7 @@
 //! **The versioned decision** — the part of a spec's provenance that every spec shares.
 //!
 //! A *spec* (an application's composition, a component's contract) is data; the **decision** is the
-//! record of someone having accepted one. Whatever the spec is, the record has the same shape: which
+//! record of someone having accepted one. Whatever the spec is, the record has the same structure: which
 //! door it came through ([`Source`]), how many times this spec has been decided ([`Decision::version`]),
 //! when, and the [`fingerprint`] of the spec it ratifies. Only the summary *beside* that core differs —
 //! an application records its framework and justification, a component its kind and description — so
@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 /// Each spec owns the doors that make sense for it — an application is decided from its
 /// `composition.spire` or a form, a component from what a person stated or a model filled — but a
 /// reader of *any* record parses the door the same way, and a stored record has to be readable by a
-/// build that did not write it. So the vocabulary is per spec and the *shape* is here.
+/// build that did not write it. So the vocabulary is per spec and the *structure* is here.
 pub trait Source: Copy + PartialEq + Eq + std::fmt::Debug {
     /// The stored name, and the name a reader sees.
     fn as_str(self) -> &'static str;
@@ -209,7 +209,7 @@ pub fn freshness<S>(record: Option<&Decision<S>>, current: &str) -> DesignFreshn
 /// fingerprints — so a reader sees *that* they differ, without re-deriving either.
 ///
 /// Lives here, beside the derivation, rather than in the caller that used to hold it: both the
-/// application door (`project/verifyApplication`) and the component doors answer the same shape, and
+/// application door (`project/verifyApplication`) and the component doors answer the same structure, and
 /// two copies of this mapping would be two places for the wire to drift.
 pub fn freshness_json(freshness: &DesignFreshness) -> Value {
     match freshness {

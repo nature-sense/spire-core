@@ -330,11 +330,11 @@ impl LlmProfiles {
     }
 }
 
-/// The shape a profile had before entries were self-contained: one connection
+/// The structure a profile had before entries were self-contained: one connection
 /// carrying a model and a budget per role.
 ///
 /// Only ever *read*, to split a store written by an earlier build into the
-/// entries this one keeps. Nothing writes this shape.
+/// entries this one keeps. Nothing writes this structure.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default)]
 struct SplitRoleConfig {
@@ -397,7 +397,7 @@ const ROLE_TEMPERATURE: f32 = 0.2;
 /// a `<name>-planning` entry and a `<name>-coding` entry, each carrying the model,
 /// budget and temperature that role used to send. That is what keeps the upgrade
 /// behaviour-preserving — a single entry cannot carry `planning_max_tokens` *and*
-/// `coding_max_tokens`, which the old shape really did.
+/// `coding_max_tokens`, which the old structure really did.
 fn split_role_profiles(legacy: &MultiModelProfiles) -> LlmProfiles {
     let mut profiles = BTreeMap::new();
     let mut assignment = LlmAssignment::default();
@@ -489,8 +489,8 @@ fn read_profiles_file() -> Option<(LlmProfiles, bool)> {
             .ok()
             .map(|profiles| (profiles, false));
     }
-    // Anything else is the earlier shape, where one connection carried a model
-    // per role. Split it, and report that the shape changed so the caller can
+    // Anything else is the earlier structure, where one connection carried a model
+    // per role. Split it, and report that the structure changed so the caller can
     // write the upgrade back.
     let legacy: MultiModelProfiles = serde_json::from_value(value).ok()?;
     Some((split_role_profiles(&legacy), true))
@@ -544,7 +544,7 @@ fn load_profiles() -> LlmProfiles {
     if let Some((profiles, migrated)) = read_profiles_file() {
         let profiles = profiles.normalized();
         if migrated {
-            // The file was in the shape a build wrote when a profile carried a
+            // The file was in the structure a build wrote when a profile carried a
             // model per role. The split above is the upgrade; writing it back is
             // what makes it permanent, and it is best effort so a read-only
             // config dir does not turn loading into an error.
@@ -1339,11 +1339,11 @@ mod tests {
         }
     }
 
-    /// The upgrade is one-way and one-time: reading a store in the old shape
+    /// The upgrade is one-way and one-time: reading a store in the old structure
     /// writes the new one back immediately, so a second read must not split it
-    /// again and the file on disk is in the entry-per-model shape from then on.
+    /// again and the file on disk is in the entry-per-model structure from then on.
     #[test]
-    fn the_split_happens_once_and_the_new_shape_is_kept() {
+    fn the_split_happens_once_and_the_new_structure_is_kept() {
         let tmp = tempfile::tempdir().unwrap();
         let _dir = ConfigDirGuard::new(tmp.path());
         put(
@@ -1357,7 +1357,7 @@ mod tests {
         let written = std::fs::read_to_string(tmp.path().join("llm-profiles.json")).unwrap();
         assert!(
             written.contains("\"assignment\""),
-            "the file is in the new shape: {written}"
+            "the file is in the new structure: {written}"
         );
         assert!(!written.contains("planning_max_tokens"), "{written}");
 
@@ -1441,7 +1441,7 @@ mod tests {
 
     /// A dangling pointer (a hand-edited file, or an entry removed by some other
     /// means) resolves to a real entry instead of leaving the process on the
-    /// compiled-in defaults — and the new shape's assignment is honoured.
+    /// compiled-in defaults — and the new structure's assignment is honoured.
     #[test]
     fn a_dangling_assignment_resolves_to_a_real_profile() {
         let tmp = tempfile::tempdir().unwrap();

@@ -61,12 +61,12 @@ pub struct BuildMetadata {
     /// the default. Empty when the project builds on one platform only.
     #[serde(default)]
     pub platform_targets: Vec<String>,
-    /// The project's structural shape (one of the [`ProjectStructure`] variants),
+    /// The project's structure (one of the [`ProjectStructure`] variants),
     /// serialized as its snake_case key unless it is the default (`native`).
     #[serde(default, skip_serializing_if = "is_native_structure")]
     pub structure: ProjectStructure,
     /// Named, independently-addressable slices of a composite project. For the
-    /// Hal shape these are `common` (shared toolkit + HAL contracts) and one
+    /// HAL, these are `common` (shared toolkit + HAL contracts) and one
     /// platform domain per target (`rpi5`, `rock3c` — app code + that
     /// platform's HAL implementation).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,7 +171,7 @@ pub enum SourceRole {
     Shared,
 }
 
-/// The structural shape of a project, stated by a declaration in its build files rather than
+/// The structure of a project, stated by a declaration in its build files rather than
 /// inferred from its layout.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

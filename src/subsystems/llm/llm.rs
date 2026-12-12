@@ -271,7 +271,7 @@ pub struct LlmConfig {
     ///                   real code and the promised `// TODO`s
     /// The Qwen3 family's own guidance is to leave repetition penalties off — in a JSON string
     /// (quotes, braces, `\n` escapes) they penalise the most frequent tokens first, which is the
-    /// shape of the collapse. DeepSeek's planning loop was cured by the temperature bump and the
+    /// structure of the collapse. DeepSeek's planning loop was cured by the temperature bump and the
     /// doubled budget (see `request_body`), so this stays off by default and is turned ON for a
     /// local Qwen3 profile.
     pub disable_repetition_penalties: bool,
@@ -382,7 +382,7 @@ impl AppleFoundationModelsBackend {
 
     /// What the helper reads: the prompt and the sampling settings that travel with it.
     ///
-    /// A role does not shape this body — Foundation Models has no json_object envelope to
+    /// A role does not change this body — Foundation Models has no json_object envelope to
     /// set and no repetition penalties to drop — so the role only ever reaches the log.
     fn request_body(config: &LlmConfig, prompt: &str) -> Value {
         serde_json::json!({
@@ -435,7 +435,7 @@ impl AppleFoundationModelsBackend {
     /// The most specific thing a failed run said, from its stdout JSON first and its
     /// stderr second.
     ///
-    /// The contract's failure shape is a JSON object with `error`, which a helper writes to
+    /// The contract's failure structure is a JSON object with `error`, which a helper writes to
     /// stdout *and* accompanies with a non-zero exit — that is what the Swift bridge does,
     /// so reading only stderr would turn "model unavailable: modelNotReady" into an empty
     /// message.
@@ -584,7 +584,7 @@ pub trait CompletionBackend: Send + Sync {
 /// Every OpenAI-compatible endpoint: a hosted API, or a local server on the LAN.
 ///
 /// This is the codebase's original client — the pooled HTTP client, the retry that rides
-/// out a sleeping server, the role-shaped body, the `choices`/`usage` reply — moved behind
+/// out a sleeping server, the per-role body, the `choices`/`usage` reply — moved behind
 /// [`CompletionBackend`] unchanged. The **key guard and the `Authorization` header live
 /// here**, because a bearer key is a property of this wire rather than of asking a model:
 /// a guard that could not tell the difference is what made a keyless profile unusable.
@@ -611,7 +611,7 @@ impl OpenAiBackend {
         Ok(())
     }
 
-    /// Refuse a profile that does not speak this wire, for the request shapes only it has.
+    /// Refuse a profile that does not speak this wire, for the request structures only it has.
     ///
     /// `messages`, `tools` and `stream` are OpenAI wire vocabulary. A profile on another
     /// provider is told so in one sentence rather than being sent a request its backend
@@ -641,7 +641,7 @@ impl OpenAiBackend {
     /// again for the same refusal.
     ///
     /// `what` names the request in the log and the final error, so the four call
-    /// shapes stay distinguishable in `llm.log`.
+    /// structures stay distinguishable in `llm.log`.
     ///
     /// `api_key` travels with the call rather than being read off the actor: each
     /// role may point at a profile with its own endpoint and its own key.
@@ -734,7 +734,7 @@ impl OpenAiBackend {
         // PLANNING REQUESTS: JSON-Object mode + anti-repetition sampling.
         //
         // History (verified live 2026-08-18):
-        // 1. `deepseek-chat` drifted across output shapes → pinned to
+        // 1. `deepseek-chat` drifted across output structures → pinned to
         //    `response_format: {"type":"json_object"}` with a fixed envelope.
         // 2. With pure `temperature: 0` (greedy), the model entered a
         //    repetitive-degeneration loop (same `use rmcp::service::…` lines
@@ -747,7 +747,7 @@ impl OpenAiBackend {
         // plus OpenAI-compatible repetition penalties (verified accepted by the
         // API), and a larger output budget so a resolved (non-looping) answer —
         // which routinely outgrows a 4096-token chat budget — never truncates.
-        // The envelope stays fixed (json_object): the shape guarantee is
+        // The envelope stays fixed (json_object): the structure guarantee is
         // preserved. The temperature and the budget are the entry's, so both are
         // still the user's to set per profile.
         let body = request_body_for(config, prompt, role);
@@ -1067,7 +1067,7 @@ fn request_body_for(config: &LlmConfig, prompt: &str, role: LlmModelRole) -> Val
         // other token: by the time a reply is a few thousand tokens old the
         // newline is the most penalised token in the vocabulary, so the model
         // cannot end the line and can only keep appending. That is exactly the
-        // shape of the two captured collapses (0 newlines in a 4.4 KB reply;
+        // structure of the two captured collapses (0 newlines in a 4.4 KB reply;
         // 20 newlines in a 27.5 KB reply) and why they only ever happened to
         // long replies. A loop is the symptom these penalties were meant to
         // cure; in code they are what makes it unescapable.
@@ -1140,7 +1140,7 @@ impl LlmActor {
         // The agent loop and chat use the base entry: one connection, one key,
         // one budget for every turn of a conversation.
         let config = &self.configs.base;
-        // Only an `openai` profile can serve this shape, and only with a key: `messages`
+        // Only an `openai` profile can serve this structure, and only with a key: `messages`
         // and `tools` are that wire's vocabulary, and the guard that asks for the key
         // belongs to the backend that would send it.
         OpenAiBackend::require_wire(config)?;
@@ -1245,7 +1245,7 @@ impl LlmActor {
         // The tool loop is the base role: the profile assigned to `base` owns the
         // endpoint, the key, the model and the strict-mode switch.
         let config = &self.configs.base;
-        // Only an `openai` profile can serve this shape, and only with a key: `messages`
+        // Only an `openai` profile can serve this structure, and only with a key: `messages`
         // and `tools` are that wire's vocabulary, and the guard that asks for the key
         // belongs to the backend that would send it.
         OpenAiBackend::require_wire(config)?;
@@ -1421,7 +1421,7 @@ impl LlmActor {
         }
 
         // One line per exchange, before the tool-call branches below split into
-        // three return paths — so every shape of answer is timed and counted.
+        // three return paths — so every kind of answer is timed and counted.
         let usage = &json["usage"];
         tracing::info!(
             "[LLM] CompleteWithTools response: status={}, prompt_tokens={}, completion_tokens={}, finish_reason={}, {:.1}s",

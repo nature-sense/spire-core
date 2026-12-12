@@ -274,7 +274,7 @@ fn schema_guide() -> String {
     let example = serde_json::to_string_pretty(&example_gis_spec())
         .unwrap_or_else(|_| "{\"app\":{}}".to_string());
     // Plain raw string (no format braces) — the GIS example is appended below.
-    let guide = r#"APPSPEC JSON SCHEMA (emit exactly this shape):
+    let guide = r#"APPSPEC JSON SCHEMA (emit exactly this structure):
 - app: {"name": "<project name, FIXED — never change it>", "goal": "<one-line goal>"}
 - graph: the app's memory-graph schema (what its actors persist/query). Optional
   but strongly encouraged — describe at least the core nodes:

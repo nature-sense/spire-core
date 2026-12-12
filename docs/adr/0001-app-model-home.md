@@ -119,7 +119,7 @@ is a `pub use spire_core::decision::*;` shim (esp32 owned it; spire-code used to
 carry `fingerprint`/`fnv1a64`/`DesignFreshness` inline in `composition_graph.rs`).
 `spire-code`'s `composition_graph.rs` adopted the shared
 `DesignRecord { decision: Decision<DesignSource>, framework, justification }`
-shape, so the decision layer of both apps' `composition_graph.rs` is identical and
+structure, so the decision layer of both apps' `composition_graph.rs` is identical and
 single-sourced with byte-identical record properties. Verified: all three crates
 `cargo check --all-targets` EXIT 0, 0 warnings; full app suites green. Remaining
 Phase-3 drift is the ESP-facet superset in `composition_graph.rs` and the
@@ -128,7 +128,7 @@ Phase-3 drift is the ESP-facet superset in `composition_graph.rs` and the
 **Status update (spec boundary readers → `app_model`).** The pure "read/check a
 spec's boundary facts" helpers — `board_from_json` (the ESP-IDF **superset**: a
 `board.board` catalogue id and every `sdkconfig` `KEY=VALUE` line, all
-`#[serde(default)]` and neutral for a host board that omits them), the shape
+`#[serde(default)]` and neutral for a host board that omits them), the structure
 checks `is_identifier`/`is_field_name` (now `pub`, shared by both `validate`
 bodies), the private `is_component_name`/`is_kconfig_line`, and the framework
 readers `declared_framework`/`framework_from_name` — now live once in
@@ -206,7 +206,7 @@ already carries, whose same-named resource is reached `via: library`, becomes
 class its header declares) — and their report items `SourceCorrection`/
 `TypeSettlement` (each with a one-sentence `sentence()`) now live once in
 **`spire-core::app_model::application`**. Each takes its one tree fact as a closure
-(`has`/`type_of`), the same shape as `component_plan`'s `has`, so the rule is
+(`has`/`type_of`), the same structure as `component_plan`'s `has`, so the rule is
 testable without a tree; the esp32-only `_with_library` wrappers in `idf_projects`
 (which read `set(SPIRE_LIBRARY_DIR …)`) stay. `spire-code` never had these (0
 occurrences), so this is additive to the host, not a dedupe — no host test changed,

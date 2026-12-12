@@ -49,7 +49,7 @@ pub struct ScaffoldFile {
 /// The static facts a backend declares about the projects it produces.
 ///
 /// These are the answers the wizard and the fill guard need before a single
-/// file is written: which build system, which structural shape, whether the
+/// file is written: which build system, which structure, whether the
 /// project is cross-compiled, and which registry targets it serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendTarget {
@@ -57,7 +57,7 @@ pub struct BackendTarget {
     pub platform_targets: Vec<String>,
     /// The build-system label (e.g. `"Cargo"`, `"CMake/IDF"`).
     pub build_system: String,
-    /// The structural shape the emitted project has.
+    /// The structure the emitted project has.
     pub structure: ProjectStructure,
     /// `true` when the project is embedded (cross-compiled), never a host build.
     pub embedded: bool,

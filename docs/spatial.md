@@ -33,10 +33,10 @@ feature spanning many tiles is drawn correctly in each.
 
 ## Storing location on nodes
 
-Any `AttrNode` can carry location. Two shapes are stored; both are queryable by
+Any `AttrNode` can carry location. Two structures are stored; both are queryable by
 every `SpatialQuery` variant:
 
-| Shape | Property keys | Set with |
+| Structure | Property keys | Set with |
 | --- | --- | --- |
 | Point | `latitude`, `longitude` (+ degenerate bounding box) | `AttrNode::set_geo_point(Point)` |
 | Geometry | `geometry` (GeoJSON-serialized) + derived bounding box | `AttrNode::set_spatial_geometry(&Geometry)` |

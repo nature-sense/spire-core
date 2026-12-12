@@ -164,7 +164,7 @@ intact — the same reason `scaffold` is a sibling. Each app's
 `fingerprint`/`fnv1a64`/`DesignFreshness` inline in `composition_graph.rs`).
 `spire-code`'s `composition_graph.rs` adopted esp32's
 `DesignRecord { decision: Decision<DesignSource>, framework, justification }`
-shape (a `Source` impl for `DesignSource`; `freshness`/`design_record_node`/
+structure (a `Source` impl for `DesignSource`; `freshness`/`design_record_node`/
 `reconstruct_design_record` delegating to `Decision`), so the decision layer of
 both `composition_graph.rs` is now identical and single-sourced, and the record's
 node properties (`source_kind`/`design_version`/`decided_at`/`fingerprint`) are
@@ -182,7 +182,7 @@ The pure "read/check a spec's boundary facts" helpers moved from each app's
 `build/application_spec.rs` onto `app_model::application`: `board_from_json` (the
 ESP-IDF **superset** — it also checks a `board.board` catalogue id and every
 `sdkconfig` `KEY=VALUE` line, all `#[serde(default)]`, so a host board that omits
-them is unchanged), the shape checks `is_identifier`/`is_field_name` (now `pub`,
+them is unchanged), the structure checks `is_identifier`/`is_field_name` (now `pub`,
 used by both `validate` bodies), the private `is_component_name`/`is_kconfig_line`,
 and the framework readers `declared_framework`/`framework_from_name`. It is
 `serde`/`serde_json`/`std` only (no `chrono`), so it stays inside the pure model,
@@ -268,7 +268,7 @@ Still esp32-only (not a dedupe): the compose leg (`brief_for_prompt`,
 **Phase 3 progress (landed & verified) — library reconciliation rules shared (`reconcile_sources` + `reconcile_types`):**
 The two pure **library reconciliation** rules moved from esp32's
 `application_spec.rs` onto `app_model::application`, each taking its one tree fact
-as a closure so the rule is testable without a tree (the same shape as
+as a closure so the rule is testable without a tree (the same structure as
 `component_plan`'s `has`): `reconcile_sources(&mut ApplicationSpec, has: impl
 Fn(&str) -> bool) -> Vec<SourceCorrection>` — every `stub`/unstated **component**
 whose same-named resource is reached `via: library` and that `has` confirms, set
@@ -356,7 +356,7 @@ items remain the divergent `examples`/`validate`, the esp32-only compose leg, an
 `app_model::capability_vocabulary` gained the additive half its file header promised. `merged(base,
 additions)` is the rule as a **pure** function of two trees: an overlay may add a category, add a name
 under a category, and widen an `enum[...]` option on a name it has — and may not retype a property, add
-a property to a known shape, or remove anything, because absence is omission rather than instruction, so
+a property to a known structure, or remove anything, because absence is omission rather than instruction, so
 "forget this" has no spelling. `install(additions)` parses, merges and publishes the result behind a
 `RwLock<Option<Value>>`, whole or not at all (a refusal returns the paths and leaves the floor standing);
 an empty document is how the embedded grammar is restored. `embedded()` caches the parse in a
@@ -368,7 +368,7 @@ tests are untouched. **Verified:** `spire-core` `cargo test` every target EXIT 0
 ignored; the new `tests/capability_overlay_tests.rs` 2 passed; doc-tests 0), `cargo clippy --lib
 --tests` EXIT 0 with no lint on a new line, `rustfmt --check` clean. Measured, not assumed: the two
 `install` tests are a test binary of their own because `install` writes a process-global and
-`the_catalogue_carries_each_paths_shape` reads a catalogue and then `is_known_path` on every path in it
+`the_catalogue_carries_each_paths_structure` reads a catalogue and then `is_known_path` on every path in it
 — as lib unit tests, an install landing between those reads made one test see two grammars. The merge
 rule stays a unit test because `merged` is pure. Both apps' `capability_vocabulary.rs` shims gain the
 three functions for free (they glob re-export the module).

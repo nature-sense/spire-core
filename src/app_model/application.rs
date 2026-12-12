@@ -17,7 +17,7 @@
 //! `ApplicationSpec::message_decl` encode the model's own message-identity rule (a
 //! set's id and its kinds normalise to one C++ name); no rendering lives here. The
 //! board/framework readers (`board_from_json`, `declared_framework`,
-//! `framework_from_name`) and the shape checks (`is_identifier`, `is_field_name`)
+//! `framework_from_name`) and the structure checks (`is_identifier`, `is_field_name`)
 //! are here too, so a spec is read the same way in either app. So is the pure
 //! library reconciliation (`component_plan` + its `ComponentPlan`/`ComponentStub`/
 //! `PublishedComponent`), whose `notices` list is the ESP-IDF superset.
@@ -48,7 +48,7 @@
 //! (a held library component with no `type` takes the class its header declares)
 //! -- and their report items `SourceCorrection`/`TypeSettlement` (each with a
 //! one-sentence `sentence()`) live here too. Each takes its one tree fact as a
-//! closure (`has`/`type_of`), the same shape as `component_plan`'s `has`, so the
+//! closure (`has`/`type_of`), the same structure as `component_plan`'s `has`, so the
 //! rule is testable without a tree; the esp32-only `_with_library` wrappers in
 //! `idf_projects` stay, because they read the library.
 
@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Stated rather than inferred, for the same reason a component states its kind: a later reader — a
 /// prompt, a person, another tool — has to be able to tell what an application is without deducing it
-/// from the shape of `main/`.
+/// from the structure of `main/`.
 pub const APPLICATION_FRAMEWORK_KEY: &str = "SPIRE_APPLICATION_FRAMEWORK";
 
 /// The application framework a spec is written for.
@@ -304,7 +304,7 @@ pub struct BoardChoice {
     ///
     /// Here rather than in the board catalogue because the fact is **per project**: two applications on
     /// one board may target different silicon, and the revision a given unit carries is the unit's, not
-    /// the model's. Empty — the shape every design without a statement has, and what a record written
+    /// the model's. Empty — the structure every design without a statement has, and what a record written
     /// before this field existed reads as — means the design asks for nothing beyond `CONFIG_IDF_TARGET`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sdkconfig: Vec<String>,
@@ -354,7 +354,7 @@ pub struct Resource {
     /// refused rather than read as "this application has none" — which is the whole reason the
     /// vocabulary exists.
     ///
-    /// The wire shape is `roles: [...]`. A bare `role: "sensing.temperature"` is accepted as **sugar**
+    /// The wire structure is `roles: [...]`. A bare `role: "sensing.temperature"` is accepted as **sugar**
     /// for a one-element list, so a spec written before multi-role parts still parses.
     #[serde(alias = "role", default, deserialize_with = "de_roles")]
     pub roles: Vec<String>,
@@ -375,7 +375,7 @@ pub struct Resource {
     pub address: String,
 }
 
-/// Read a resource's `roles` from either wire shape: the canonical `roles: [a, b]` list, or a bare
+/// Read a resource's `roles` from either wire structure: the canonical `roles: [a, b]` list, or a bare
 /// `role: "a"` — the older, single-capability form — as sugar for `[a]`.
 ///
 /// The two are *one* field, not two: a device that is one capability is the common case, and reading
@@ -530,12 +530,12 @@ pub struct SecurityFacet {
     pub requires: Vec<String>,
 }
 
-/// One **declaration** in the `messages:` block: the shape of a message, stated once.
+/// One **declaration** in the `messages:` block: the structure of a message, stated once.
 ///
-/// An actor is *a message type* — one `struct`, one mailbox, one `on_message`. But the shape of that type
+/// An actor is *a message type* — one `struct`, one mailbox, one `on_message`. But the structure of that type
 /// is a fact about whatever is at the other end of the edge (a device's reading, a frame, a screen's
 /// report), so left alone it is written by hand in the fill, inside the stub the scaffold emits. This
-/// block is where the design can **state it instead**, so the shape it decided is carried into the stub
+/// block is where the design can **state it instead**, so the structure it decided is carried into the stub
 /// rather than being re-decided there.
 ///
 /// A declaration is one of two things, and one list holds both — the way [`Unit`] holds components, actors
@@ -624,7 +624,7 @@ pub struct ApplicationSpec {
     /// which is the rule that makes "nothing invented" checkable rather than a hope. See [`Resource`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<Resource>,
-    /// The **messages** this application declares: the shape of each message it states, and the inboxes
+    /// The **messages** this application declares: the structure of each message it states, and the inboxes
     /// that take more than one kind of message. Empty for the ordinary case, where every type is written
     /// by hand in the fill. An actor's `message`, a stage's port and a set's `kinds` all **refer** to a
     /// declaration by its id: a **set** becomes the composite `std::variant` of its kinds, a **type** the
@@ -773,7 +773,7 @@ pub fn board_from_json(value: &serde_json::Value) -> Result<BoardChoice, String>
             "`board` is not a board ({e}): it needs a `chip`, and a `bsp` when the board has one"
         )
     })?;
-    // The catalogue id, when the caller knows one. Shape and not existence: whether *this machine*
+    // The catalogue id, when the caller knows one. The type, not existence: whether *this machine*
     // holds the entry is a catalogue question, asked where the board's wiring is read.
     if !board.board.trim().is_empty() && !is_identifier(board.board.trim()) {
         return Err(format!(
@@ -910,7 +910,7 @@ pub fn framework_from_name(name: &str) -> Result<ApplicationFramework, String> {
 
 /// Read the model's answer.
 ///
-/// The model returns **JSON** — the same shape the other prompts in this codebase ask for, and for the
+/// The model returns **JSON** — the same structure the other prompts in this codebase ask for, and for the
 /// same reason: a step that can be parsed is a step a tool can check, and `serde` names the field that
 /// is wrong when it is. What this deliberately does *not* do is validate: a spec that parses and does
 /// not validate is the normal intermediate state, and [`validate`] is a separate answer so a reviewer
@@ -938,7 +938,7 @@ pub fn parse_spec(text: &str) -> Result<ApplicationSpec, String> {
 /// carries comments (the JSON `APPLICATION_FILE` cannot), that a person can hand-format, and that
 /// `serde` already reads elsewhere in this codebase. JSON is a **subset** of YAML, so a
 /// fence-wrapped JSON answer parses here too — which keeps a model's output valid when it returns the
-/// spec in the shape it always has.
+/// spec in the structure it always has.
 ///
 /// The parser is strict and it is `serde`'s: a field of the wrong type, an unknown variant or a
 /// misindented block is refused, and `serde_yaml` names the line and column. A composition that is
@@ -1057,7 +1057,7 @@ pub struct LibraryComponent {
     /// This is what lets a design *find* the component it means: a brief that asks for
     /// `radio.bluetooth` can see that the library's `ble` is the thing that provides it, rather than
     /// inventing a `ble_stream` driver for a radio the silicon already has. A name alone cannot say
-    /// that, and the kind alone says only *what shape* it is, not *what it does*.
+    /// that, and the kind alone says only *what kind* it is, not *what it does*.
     pub provides: Vec<String>,
 }
 
@@ -1190,7 +1190,7 @@ pub fn component_plan(application: &ApplicationSpec, has: impl Fn(&str) -> bool)
             // `validate` refuses this, so reaching it means a plan was asked for from a spec nobody
             // checked: said rather than guessed, because the role is what decides the skeleton.
             plan.problems.push(format!(
-                "'{}' is a component with no role, so there is no shape to write",
+                "'{}' is a component with no role, so there is no structure to write",
                 unit.id
             ));
             continue;
@@ -1369,7 +1369,7 @@ pub fn validate(spec: &ApplicationSpec) -> Result<(), Vec<String>> {
         ));
     }
 
-    // The messages a design declares, held together: one id, a shape that is **one** of the two — a set
+    // The messages a design declares, held together: one id, a structure that is **one** of the two — a set
     // of kinds or a type of fields — and nothing that makes one C++ name mean two things. A
     // declaration's id is the name an actor's `message` refers to it by, and the name of the C++ type
     // the scaffold derives from it: the `std::variant` of a set's kinds, the `struct` of a type's fields.
@@ -1400,7 +1400,7 @@ pub fn validate(spec: &ApplicationSpec) -> Result<(), Vec<String>> {
             ));
         }
         // A declaration is a **set** or a **type**, never both: a set becomes a `std::variant` and a type
-        // a `struct`, and one id cannot be both shapes. Stating both asks the scaffold to pick one.
+        // a `struct`, and one id cannot be both structures. Stating both asks the scaffold to pick one.
         if !decl.kinds.is_empty() && !decl.fields.is_empty() {
             problems.push(format!(
                 "the message '{}' declares both `kinds` and `fields` — a declaration is one or the \
@@ -1471,7 +1471,7 @@ pub fn validate(spec: &ApplicationSpec) -> Result<(), Vec<String>> {
     // **One namespace.** A set becomes a `std::variant` under its id, and every other name here becomes a
     // `struct` — the kinds, each bare actor `message`, each stage's port value. So a set whose id
     // normalises to one of those would declare the same name twice, once a struct and once an alias, and
-    // the actor that named the other would be built against a type of the wrong shape. A kind reused as a
+    // the actor that named the other would be built against a type of the wrong structure. A kind reused as a
     // bare message is *not* a collision: that is the sharing a set exists for.
     let struct_names: BTreeSet<String> = spec
         .messages
@@ -1910,7 +1910,7 @@ fn unit_kind_str(kind: UnitKind) -> &'static str {
 /// Is `text` a **Bluetooth UUID** — a 16-/32-bit value (`0x181A`, `0x0000181A`) or a 128-bit one
 /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)?
 ///
-/// The *shape* is checked here, and deliberately the wire's shape rather than a canonical spelling: a
+/// The *structure* is checked here, and deliberately the wire's structure rather than a canonical spelling: a
 /// phone matches the bits, so `0x181A` and the 128-bit alias of it are two spellings of one UUID and
 /// the design may write either. What is refused is a value no phone can match — a name, a truncated
 /// group, a byte in the wrong place.
@@ -1934,8 +1934,8 @@ pub fn is_ble_uuid(text: &str) -> bool {
 /// UUIDs a phone must match are a product fact that lives in neither the design (unless stated here)
 /// nor the `ble` component (which knows the mechanism, not this product's slots). So the service and
 /// its characteristics are stated in the composition, and every characteristic names the messages it
-/// carries — each one a message the design declares, because a phone handed a shape nobody declared is
-/// a shape nobody can encode.
+/// carries — each one a message the design declares, because a phone handed a structure nobody declared is
+/// a structure nobody can encode.
 ///
 /// The three ways it can be wrong are separate sentences, because they are separate repairs: a BLE
 /// transport with no contract (state one), a contract on a transport that is not BLE (the block is for
@@ -2078,7 +2078,7 @@ fn validate_ble_facet(spec: &ApplicationSpec, ble: &BleFacet, problems: &mut Vec
                 problems.push(format!(
                     "the `ble` characteristic '{}' names the message '{}', which the design does not \
                      declare — add it to `messages:` (a type or a set) or fix the name; a phone can \
-                     only be handed a shape the design states",
+                     only be handed a structure the design states",
                     name, message
                 ));
             }
@@ -2218,7 +2218,7 @@ pub fn repair_request(request: &str, previous: &str, problems: &[String]) -> Str
     )
 }
 
-/// The **six points** every description is read against — the fixed shape of a brief's `points`.
+/// The **six points** every description is read against — the fixed structure of a brief's `points`.
 ///
 /// One entry per point: the `id` a `points` entry carries, and the question the request asks about it.
 /// Named here, rendered into [`brief_request`] and checked by [`validate_brief`], so the six questions
@@ -2300,7 +2300,7 @@ pub const BRIEF_FORK_CEILING: usize = 2;
 ///   naming what it senses **and** what it acts on (a display and a touch screen are units);
 /// * `points` — the description read against **each of the six questions** ([`BRIEF_POINTS`]): what the
 ///   description **said** about the point, and what was **decided** where it said nothing;
-/// * `contracts` — the **shape of a message** the brief decided: its name and the fields that cross the
+/// * `contracts` — the **structure of a message** the brief decided: its name and the fields that cross the
 ///   edge ([`BriefContract`]), stated in the same schema a `messages:` declaration uses so the compose
 ///   leg can carry it rather than ask for it again;
 ///
@@ -2313,8 +2313,8 @@ pub const BRIEF_FORK_CEILING: usize = 2;
 /// What the brief never does is name a board, a resource, a driver, a wiring edge or a *unit's* kind.
 /// Those are steps two and three's to decide, and a brief that guessed them would be a decomposition
 /// nobody asked for — the exact collision the brief exists to avoid. `contracts` is the one exception,
-/// and it is not one in spirit: a message's **shape** is a decision the brief already made in prose
-/// ("the shape of a message" is named among the proposals its prompt asks for), and stating it
+/// and it is not one in spirit: a message's **structure** is a decision the brief already made in prose
+/// ("the structure of a message" is named among the proposals its prompt asks for), and stating it
 /// structurally is what stops the fill from making the same decision a third time from memory. A
 /// contract names no mailbox, no edge and no unit — it says what one message *is*, never who sends it.
 ///
@@ -2351,17 +2351,17 @@ pub struct DesignBrief {
     ///
     /// A `gaps` entry was a question the person had to answer by rewriting their description — coding in
     /// English — which is both the slowest way to answer a question and the only one the old brief
-    /// offered. A reading is the opposite shape: the model answers the point, names the sentence it
+    /// offered. A reading is the inverse: the model answers the point, names the sentence it
     /// answered from in `said`, and where it had to supply the answer itself it says what it supplied in
     /// `decided`. Nothing here is a count, so nothing here can be counted differently twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<BriefPointRead>,
-    /// The **message contracts** the brief decided: the shape of a message, stated as the fields that
+    /// The **message contracts** the brief decided: the structure of a message, stated as the fields that
     /// cross the edge ([`BriefContract`]).
     ///
     /// This is the one **structure** a brief holds, and it is here because the alternative is worse. The
-    /// shape of a message is decided at brief time, in the `decided` prose of the `senses` and `acts_on`
-    /// points; the decomposition keeps only its *name*; and the fill then re-decides the shape by hand
+    /// structure of a message is decided at brief time, in the `decided` prose of the `senses` and `acts_on`
+    /// points; the decomposition keeps only its *name*; and the fill then re-decides the structure by hand
     /// inside the stub the scaffold wrote. Three statements of one decision, two of them from memory.
     /// A contract states it once, in the same schema a declaration uses, so the compose leg can carry it
     /// into `messages:` instead of asking for it again (`docs/composition-stages.md`).
@@ -2371,7 +2371,7 @@ pub struct DesignBrief {
     /// contract for a message the composition never uses is not carried at all (see
     /// `promote_contracts`), because a declaration nothing names is refused by [`validate`].
     ///
-    /// Empty is the ordinary answer: a brief that decided no message's shape leaves the type to the
+    /// Empty is the ordinary answer: a brief that decided no message's structure leaves the type to the
     /// fill, exactly as one that decided nothing else leaves its point to the person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contracts: Vec<BriefContract>,
@@ -2408,12 +2408,12 @@ pub struct BriefPointRead {
     pub said: String,
     /// What was **decided** for the point where the description says nothing: the answer the model
     /// supplied, including the proposals a brief was already allowed to make (a screen's look, a
-    /// message's shape). Empty exactly when the description answered the point.
+    /// message's structure). Empty exactly when the description answered the point.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decided: String,
 }
 
-/// One **message contract** a brief decides: the shape of a message, as the fields that cross the edge.
+/// One **message contract** a brief decides: the structure of a message, as the fields that cross the edge.
 ///
 /// The fields are [`MessageField`]s rather than a parallel type, and that is the whole point: the brief
 /// and the composition state a field **identically** — `name`, an optional `type` carried verbatim, an
@@ -2508,9 +2508,9 @@ pub struct BriefChoice {
 /// [`BRIEF_FORK_CEILING`], and only for a decision that would change what the application is given — so
 /// the prompt, [`validate_brief`]'s check and the person's screen all read from the same constant.
 ///
-/// It also asks for **`contracts`**: the shape of a message the brief decided, in the same field schema a
+/// It also asks for **`contracts`**: the structure of a message the brief decided, in the same field schema a
 /// `messages:` declaration uses ([`BriefContract`]). That is the one structure a brief holds, and it is
-/// asked for beside the `decided` cell it belongs to — the shape was already being decided in prose
+/// asked for beside the `decided` cell it belongs to — the structure was already being decided in prose
 /// there, so the request only says where it goes.
 pub fn brief_request(description: &str) -> String {
     format!(
@@ -2533,9 +2533,9 @@ Each of the six gets one entry in `points`, and each entry has two cells:
 * `decided` — **what you decided for the point** where the description left it open. Decide it yourself:
   the rest of the design is built on this reading, so a decision you can defend is worth more to the
   person than a question they have to answer. Your own proposals belong here too — the look of a screen,
-  the shape of a message, the numbers a display shows — so the person reviews a concrete decision rather
+  the structure of a message, the numbers a display shows — so the person reviews a concrete decision rather
   than being asked for one. `decided` is `""` exactly when the description answered the point. When the
-  thing you decided is **what a message carries**, state it in `contracts` as well: that shape is the one
+  thing you decided is **what a message carries**, state it in `contracts` as well: that structure is the one
   part of a reading that otherwise gets re-decided in code.
 
 **Never hand the person a question to answer in their own words.** A question here means they edit their
@@ -2629,7 +2629,7 @@ name that is not on the list (an SD card is `storage.sd`, a real-time clock is `
   what you decided where it says nothing, empty when the description answered it. A point whose `said`
   is empty is a point the description left open, and the decision you put in `decided` is what carries
   the design forward;
-* `contracts` — the **shape of a message** you decided, each `{{ "message": "<a message name>", … }}`. The
+* `contracts` — the **structure of a message** you decided, each `{{ "message": "<a message name>", … }}`. The
   fields are what cross the edge: `{{ "name": "pm_2_5", "type": "uint16", "description": "…" }}`. The
   `type` is a **hint** carried verbatim into the code (`uint16`, `float`, `enum(tap, long_press)`), so
   write the type the thing at the other end really speaks; `name` is a bare identifier and the one part
@@ -2799,19 +2799,19 @@ pub fn validate_brief(brief: &DesignBrief) -> Result<(), Vec<String>> {
         }
         if !contracted.insert(message.clone()) {
             problems.push(format!(
-                "contract {position} states the message '{}' twice — a message has one shape, and two \
+                "contract {position} states the message '{}' twice — a message has one structure, and two \
                  contracts for one message are two answers with nothing to say which the design used",
                 contract.message
             ));
         }
-        // A contract with no fields decides no *shape* — a name with nothing under it is a **declared
+        // A contract with no fields decides no *structure* — a name with nothing under it is a **declared
         // stub**, which is what the decomposition already states by naming the message at all. Refused
         // rather than carried, because an empty declaration in the brief reads as a decision that was
         // made and would arrive in `messages:` looking like one.
         if contract.fields.is_empty() {
             problems.push(format!(
-                "contract {position} ('{}') states no `fields` — a contract is the *shape* of a message, \
-                 and a message whose shape is not decided is a name the decomposition states on its own",
+                "contract {position} ('{}') states no `fields` — a contract is the *structure* of a message, \
+                 and a message whose structure is not decided is a name the decomposition states on its own",
                 contract.message
             ));
         }
@@ -2913,7 +2913,7 @@ fn point_ids() -> String {
 
 /// The **brief phase's LLM stage**: ask, parse, check `requires` against the vocabulary, and repair.
 ///
-/// Shaped like the AppSpec requirements pass — the LLM is an injected async `call`, the repair turn is
+/// Structured like the AppSpec requirements pass — the LLM is an injected async `call`, the repair turn is
 /// a whole self-contained message, and the attempts are bounded — so the brief is tested on canned
 /// answers with no live actor and no network, and a model that cannot produce one is reported rather
 /// than asked forever.
@@ -3080,7 +3080,7 @@ impl TypeSettlement {
 ///
 /// Only what is *held* is settled: a **library** component that some actor or stage names in `uses`. A
 /// driver is not here — its class reaches the application through a `BusHandle` the device scaffolding
-/// writes, and `rolling_average`-style holding is not its shape. And a component whose type the design
+/// writes, and `rolling_average`-style holding is not its structure. And a component whose type the design
 /// **does** state is left exactly as it is: the design's word wins over the library's file, because a
 /// person who wrote a class name has a reason the scaffold cannot see.
 pub fn reconcile_types(

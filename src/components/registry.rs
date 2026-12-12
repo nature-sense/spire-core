@@ -316,7 +316,7 @@ fn version(version: &Value) -> Value {
 /// The registry's dependency entries, narrowed to what a caller can act on.
 ///
 /// `source: "idf"` is the IDF itself: a version range with **no component name** (the registry's way of
-/// saying "this needs IDF ≥ 5.4"), which is why a name may be absent here and why the two shapes are kept
+/// saying "this needs IDF ≥ 5.4"), which is why a name may be absent here and why the two structures are kept
 /// apart rather than flattened into one that lies about what the dependency is.
 fn dependencies(version: &Value) -> Value {
     let list: Vec<Value> = version
@@ -359,7 +359,7 @@ mod tests {
     /// API's, and the ones dropped (`checksums`, `docs`, `examples`, `info_metadata_keys`,
     /// `build_metadata_keys`, `maintainers`, `id`, `component_hash`, `created_at`, `discussion`,
     /// `homepage`, `downloads_total`, `documentation`, `url`, `yanked_*`) are the ones this tool does not
-    /// read. What is left is the shape a design depends on, including the two facts that are easy to get
+    /// read. What is left is the structure a design depends on, including the two facts that are easy to get
     /// wrong: the description, the targets, the licence and the dependencies live on the **version**, and
     /// an `idf` dependency has a **null name** because it is the IDF itself.
     const A_REAL_SEARCH_HIT: &str = r#"{
@@ -448,7 +448,7 @@ mod tests {
         assert!(nothing.contains("found: nothing"), "{nothing}");
     }
 
-    /// The **live** gate: the endpoint the fixtures were taken from still answers, and still in this shape.
+    /// The **live** gate: the endpoint the fixtures were taken from still answers, and still in this structure.
     ///
     /// Ignored by default because it needs the network, and a suite that fails on a plane teaches people
     /// to ignore failures. Everything it checks is also checked offline — what only this can catch is the
@@ -456,7 +456,7 @@ mod tests {
     /// freezes in the past.
     #[test]
     #[ignore = "reaches components.espressif.com"]
-    fn the_registry_answers_the_shape_the_design_reads() {
+    fn the_registry_answers_the_structure_the_design_reads() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

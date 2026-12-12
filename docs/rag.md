@@ -60,7 +60,7 @@ with `GraphRagConfig`, whose sections map to the config structs
 `OutputConfig`):
 
 ```yaml
-# ~/.spire/knowledge/<domain>/ingest.yaml  (conceptual shape)
+# ~/.spire/knowledge/<domain>/ingest.yaml  (conceptual structure)
 pipeline:
   target_platform: a7s          # → resolve_domain → "a7s"
 knowledge_domain:

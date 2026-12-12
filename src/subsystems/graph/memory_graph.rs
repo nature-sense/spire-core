@@ -106,7 +106,7 @@ fn relationship_type_to_gql_label(rel_type: &RelationshipType) -> String {
 /// stored at all. Asking serde alone cannot answer this: the enum's `#[serde(other)] Unknown` reports
 /// `Unknown` for **any** label it does not recognise, so a caller-defined predicate and a label
 /// nobody ever wrote are indistinguishable, and every edge whose predicate was not given a variant
-/// is lost to a reader that matches on predicates — the edge survives as a shape while losing the
+/// is lost to a reader that matches on predicates — the edge survives as a structure while losing the
 /// only thing it means.
 ///
 /// The `Unknown` arm needs no special case even though its own label would be spelled `Unknown`: a
@@ -1212,7 +1212,7 @@ impl MemoryGraphActor {
     ///
     /// The capability's own `properties` ride along with that metadata, each as a native GQL literal
     /// via [`Self::format_value_as_gql`]: scalars stay typed, and an array/object becomes a
-    /// JSON-encoded string (the only scalar shape the parser accepts), so a nested value like `tops`
+    /// JSON-encoded string (the only scalar type the parser accepts), so a nested value like `tops`
     /// or `link` survives. `parse_edge_from_row` reads every non-metadata key back into
     /// `GraphEdge.properties`, so these are exactly the values a caller queries the edge for.
     fn store_capability_edge_via_gql(
@@ -1515,7 +1515,7 @@ impl MemoryGraphActor {
         })
     }
 
-    /// Serialize a typed `GraphNode::Platform` into the generic JSON shape
+    /// Serialize a typed `GraphNode::Platform` into the generic JSON structure
     /// `{ "id", "name", "properties": {flat map} }` that crosses the crate
     /// boundary (the caller rebuilds its typed `Platform` view from this).
     fn platform_node_to_json(node: &AttrNode) -> Option<serde_json::Value> {
@@ -3447,7 +3447,7 @@ impl Actor for MemoryGraphActor {
                             // values ride the `devices` edge, and a capability node is identity only, so
                             // the same `media.display` is one node shared by every board that declares
                             // it. The legacy scalar `role:` is accepted too, so a payload written before
-                            // the multi-role shape still seeds.
+                            // the multi-role structure still seeds.
                             let roles: Vec<String> = device
                                 .get("roles")
                                 .and_then(|v| v.as_array())

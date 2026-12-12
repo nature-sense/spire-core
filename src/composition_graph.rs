@@ -810,7 +810,7 @@ impl Source for DesignSource {
 ///
 /// Stored as a [`node::DESIGN_RECORD`] child of the anchor ([`edge::HAS_DESIGN_RECORD`]). The
 /// versioned core — door, version, timestamp, fingerprint — is the shared [`Decision`], so a component
-/// spec's record is the same shape and reads the same way. The framework and justification are
+/// spec's record is the same structure and reads the same way. The framework and justification are
 /// mirrored here from the anchor deliberately: a decision should read as one self-contained statement,
 /// and a reader asking "why is this an actors application?" should not have to join two nodes to find
 /// out.

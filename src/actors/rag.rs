@@ -11,7 +11,7 @@
 //!
 //! Ingest is driven by the canonical `ingest.yaml` GraphRAG config format
 //! (see [`crate::actors::rag_ingest`]) — the legacy `RagManifest` /
-//! `RagSourceConfig` shapes are retired.
+//! `RagSourceConfig` types are retired.
 
 use crate::actors::rag_ingest::{self, GraphRagConfig, IngestReport};
 use crate::actors::Actor;

@@ -1,11 +1,11 @@
-//! The board-capability **vocabulary**: the names and shapes a board's facts must use.
+//! The board-capability **vocabulary**: the names and structures a board's facts must use.
 //!
 //! Not a board's facts — the grammar they are written in. It exists so that
 //! `media.video.encode.h264` means the same thing on a bare-metal board and on a Linux SBC, and so a
 //! **misspelling** can be told from a **new thing** rather than being read as "this board has none".
 //!
 //! Two rules, and they are the whole discipline:
-//!   * **Strict on shape** — a capability of the wrong shape is refused.
+//!   * **Strict on structure** — a capability whose fields do not match the grammar is refused.
 //!   * **Open on vocabulary** — a new name under a category is legal, *because* it is one line in
 //!     `capabilities.yaml`. It is still refused from a board entry, so a typo cannot become a
 //!     silent absence: the difference between *new* and *misspelled* is that someone added the former
@@ -13,10 +13,10 @@
 //!
 //! The vocabulary **ships embedded**, and an overlay may be **installed** over it while the app is
 //! running — see [`install`]. Embedded is the floor: a file a person writes can add a name, an
-//! `enum[...]` option or a whole category, and can never remove or re-shape anything the binary
-//! already validates against. So the skew this module was bought to prevent still cannot happen — a
-//! file written against an older release can only ask for *more* than the running binary knows,
-//! never for less.
+//! `enum[...]` option or a whole category, and can never remove anything, or change the structure
+//! of a capability, that the binary already validates against. So the skew this module was bought
+//! to prevent still cannot happen — a file written against an older release can only ask for
+//! *more* than the running binary knows, never for less.
 
 use serde_json::{Map, Value};
 use std::sync::{OnceLock, RwLock};
@@ -60,15 +60,15 @@ fn vocabulary() -> Value {
 ///
 /// One-directional, which is the whole rule. The overlay may add a **category**, add a **name** under
 /// a category the grammar has, and **widen an `enum[...]`** on a name it has — a new option is a new
-/// spelling of a thing already named. It may not retype a property, add a property to a known shape,
-/// or take anything away: absence is omission rather than instruction, so "forget this name" is not
-/// expressible. A document that tries is refused **whole**, with the path and the property named,
-/// because a half-applied grammar is a grammar nobody wrote.
+/// spelling of a thing already named. It may not retype a property, add a property to a capability
+/// it names, or take anything away: absence is omission rather than instruction, so "forget this
+/// name" is not expressible. A document that tries is refused **whole**, with the path and the
+/// property named, because a half-applied grammar is a grammar nobody wrote.
 ///
 /// ```text
 /// categories:
 ///   sensing:
-///     pressure: { unit: "enum[kpa, hpa]" }   # a name the grammar does not have, with its shape
+///     pressure: { unit: "enum[kpa, hpa]" }   # a name the grammar does not have, with its fields
 /// ```
 pub fn merged(vocabulary: &Value, additions: &Value) -> Result<Value, Vec<String>> {
     let Some(additions) = additions.as_object() else {
@@ -156,7 +156,7 @@ fn merge_names(
         if !node.is_object() {
             out.push(format!(
                 "{path}: a capability is a mapping, not {}",
-                shape_type_name(node)
+                value_type_name(node)
             ));
             continue;
         }
@@ -175,8 +175,9 @@ fn merge_names(
 }
 
 /// One known name against the overlay's statement of it: a **grouping** merges name by name, a
-/// **shape** merges property by property, and a name that is one in the grammar and the other in the
-/// file is refused — a capability cannot become a category, or a category a capability.
+/// **capability with fields** merges property by property, and a name that is one in the grammar and
+/// the other in the file is refused — a capability cannot become a category, or a category a
+/// capability.
 fn merge_capability(base: &Value, additions: &Value, path: &str, out: &mut Vec<String>) -> Value {
     let (base_grouping, added_grouping) = (is_grouping(base), is_grouping(additions));
     if base_grouping != added_grouping {
@@ -185,12 +186,12 @@ fn merge_capability(base: &Value, additions: &Value, path: &str, out: &mut Vec<S
             if base_grouping {
                 "a grouping of names"
             } else {
-                "a shape"
+                "a capability with fields"
             },
             if added_grouping {
                 "a grouping of names"
             } else {
-                "a shape"
+                "a capability with fields"
             }
         ));
         return base.clone();
@@ -200,18 +201,18 @@ fn merge_capability(base: &Value, additions: &Value, path: &str, out: &mut Vec<S
         let names = additions.as_object().unwrap_or(&empty);
         return merge_names(base, names, path, out);
     }
-    merge_shape(base, additions, path, out)
+    merge_structure(base, additions, path, out)
 }
 
-/// A shape node against the overlay's statement of it: the same node, or a refusal pushed onto `out`
+/// A structure node against the overlay's statement of it: the same node, or a refusal pushed onto `out`
 /// and the grammar's node left as it was. `{ <name>: T }` recurses on the *value* type, a block
 /// compares property by property, and everything else is a scalar spec ([`merge_scalar`]).
-fn merge_shape(base: &Value, additions: &Value, path: &str, out: &mut Vec<String>) -> Value {
+fn merge_structure(base: &Value, additions: &Value, path: &str, out: &mut Vec<String>) -> Value {
     let (Some(base_map), Some(added_map)) = (base.as_object(), additions.as_object()) else {
         return merge_scalar(base, additions, path, out);
     };
     if is_map_notation(base_map) && is_map_notation(added_map) {
-        let value = merge_shape(
+        let value = merge_structure(
             &base_map["str"],
             &added_map["str"],
             &format!("{path}.<name>"),
@@ -226,11 +227,11 @@ fn merge_shape(base: &Value, additions: &Value, path: &str, out: &mut Vec<String
         let at = format!("{path}.{property}");
         match merged.get(property) {
             None => out.push(format!(
-                "{path}: unknown property `{property}` (the grammar's shape does not name it)"
+                "{path}: unknown property `{property}` (the grammar does not name it)"
             )),
             Some(existing) => {
                 let existing = existing.clone();
-                let agreed = merge_shape(&existing, spec, &at, out);
+                let agreed = merge_structure(&existing, spec, &at, out);
                 merged.insert(property.clone(), agreed);
             }
         }
@@ -240,8 +241,8 @@ fn merge_shape(base: &Value, additions: &Value, path: &str, out: &mut Vec<String
 
 /// The leaves of the grammar: `str`, `int`, `bool`, `float`, a list, or an `enum[...]`. Equal specs
 /// agree, and an `enum[...]` is **widened** — an option is a *name*, and a new spelling of a thing
-/// already named is the one thing an overlay may add to a shape the grammar has. Anything else is a
-/// change of shape rather than an addition to it, and is refused.
+/// already named is the one thing an overlay may add to a capability the grammar has. Anything else
+/// is a change of structure rather than an addition to it, and is refused.
 fn merge_scalar(base: &Value, additions: &Value, path: &str, out: &mut Vec<String>) -> Value {
     if let (Some(options), Some(more)) = (
         base.as_str().and_then(enum_options),
@@ -260,8 +261,8 @@ fn merge_scalar(base: &Value, additions: &Value, path: &str, out: &mut Vec<Strin
     }
     out.push(format!(
         "{path}: the grammar has `{}`, this file has `{}`",
-        render_shape(base),
-        render_shape(additions)
+        render_structure(base),
+        render_structure(additions)
     ));
     base.clone()
 }
@@ -273,7 +274,7 @@ fn render_enum(options: &[String]) -> String {
 }
 
 /// The `{ <name>: T }` notation: one key named `str`, meaning "any key, this value type". One
-/// definition, used by [`render_shape`], [`validate_properties`] and the merge, so the notation
+/// definition, used by [`render_structure`], [`validate_properties`] and the merge, so the notation
 /// cannot come to mean two things.
 fn is_map_notation(map: &Map<String, Value>) -> bool {
     map.len() == 1 && map.contains_key("str")
@@ -373,7 +374,7 @@ pub fn capability_paths(tree: &Value) -> Vec<String> {
             let Some(child) = child.as_object() else {
                 continue;
             };
-            // The **top level is the category level** — the vocabulary's own shape — so a category is
+            // The **top level is the category level** — the vocabulary's own structure — so a category is
             // always a path segment and never a thing a board declares. That is the whole difference
             // between an empty `radio: {}` (which names nothing) and an empty `zigbee: {}` (which
             // names a capability that carries nothing else).
@@ -482,7 +483,7 @@ mod capability_path_tests {
 
     /// `io.buses` is a leaf whose children are all scalars, so it is named itself — the schema was
     /// flattened out of `{ instances: { i2c, spi, uart } }` (all mappings, which read as a grouping)
-    /// into the counts directly, the one shape the structural rule cannot disambiguate.
+    /// into the counts directly, the one case the structural rule cannot disambiguate.
     #[test]
     fn a_leaf_whose_children_are_scalars_is_named_itself() {
         let buses = serde_json::json!({ "io": { "buses": { "i2c": 2, "spi": 2, "uart": 2 } } });
@@ -587,7 +588,7 @@ mod tests {
 /// `tree["a"]["b"]`), which needs no second walk and so cannot disagree with the first.
 ///
 /// The input is a block, and a block is **category-rooted** — a chip's `capabilities:` and a board's
-/// `realized:` are the same shape, which is the point: a board says it realizes `media.camera`, and a
+/// `realized:` are the same structure, which is the point: a board says it realizes `media.camera`, and a
 /// chip says its silicon *is* `media.camera`.
 pub fn realizations(tree: &Value) -> Vec<(String, Value)> {
     capability_paths(tree)
@@ -731,7 +732,7 @@ pub fn pin_functions(tree: &Value) -> Vec<(String, Value)> {
 /// A **set keyed by name**, not a taxonomy, for the same reason `companions:` is a list: a board
 /// carries a set of parts, and the name (`display`, `rtc`) is what an application's `resources:`
 /// refers to. The roles are **normalized to a list** here (see [`device_roles`]) so a caller reads one
-/// shape, whatever the board wrote. An entry with no role names no capability, so it is dropped rather
+/// structure, whatever the board wrote. An entry with no role names no capability, so it is dropped rather
 /// than written as an edge to nothing — the same refusal as everywhere else. No block, or an empty
 /// one, yields nothing.
 pub fn devices(tree: &Value) -> Vec<(String, Value)> {
@@ -809,10 +810,10 @@ pub fn categorized_paths() -> Vec<(String, Vec<String>)> {
     groups.into_iter().collect()
 }
 
-/// Every capability path with its **shape**, in the shorthand the vocabulary is written in —
+/// Every capability path with its **structure**, in the shorthand the vocabulary is written in —
 /// `("io.usb", "{ ports: int, role: enum[host, device, otg] }")`.
 ///
-/// This is what a capture prompt hands the model so it writes a name *and* a shape the validator
+/// This is what a capture prompt hands the model so it writes a name *and* a structure the validator
 /// accepts, rather than inventing one and learning about the refusal a round later. Built from
 /// [`capability_paths`] over the same embedded vocabulary as [`unknown_names`] and
 /// [`malformed_capabilities`], so the catalogue and the checks cannot disagree.
@@ -825,31 +826,31 @@ pub fn capability_catalog() -> Vec<(String, String)> {
             for part in path.split('.') {
                 node = &node[part];
             }
-            (path, render_shape(node))
+            (path, render_structure(node))
         })
         .collect()
 }
 
-/// A shape node as the shorthand the vocabulary is written in: `str`/`int`/`enum[...]` stay as they
+/// A structure node as the shorthand the vocabulary is written in: `str`/`int`/`enum[...]` stay as they
 /// are, a list is `[T]`, a nested block is `{ key: T, ... }`, and the `{ str: T }` map notation is
 /// spelled `{ <name>: T }` so it reads as "any key, this value type".
-fn render_shape(value: &Value) -> String {
+fn render_structure(value: &Value) -> String {
     match value {
         Value::Object(map) if map.is_empty() => "{}".to_string(),
         Value::Object(map) if is_map_notation(map) => {
-            format!("{{ <name>: {} }}", render_shape(&map["str"]))
+            format!("{{ <name>: {} }}", render_structure(&map["str"]))
         }
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
             let inner: Vec<String> = entries
                 .into_iter()
-                .map(|(key, spec)| format!("{key}: {}", render_shape(spec)))
+                .map(|(key, spec)| format!("{key}: {}", render_structure(spec)))
                 .collect();
             format!("{{ {} }}", inner.join(", "))
         }
         Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(render_shape).collect();
+            let inner: Vec<String> = items.iter().map(render_structure).collect();
             format!("[{}]", inner.join(", "))
         }
         Value::String(spec) => spec.clone(),
@@ -880,10 +881,10 @@ pub fn unknown_device_roles(tree: &Value) -> Vec<String> {
     out
 }
 
-/// The capability values in `tree` whose **shape** the vocabulary refuses: a stated property of the
-/// wrong type, a property the shape does not name, or a bare value where a mapping belongs.
+/// The capability values in `tree` whose **structure** the vocabulary refuses: a stated property of
+/// the wrong type, a property the structure does not name, or a bare value where a mapping belongs.
 ///
-/// The other half of "strict on shape" beside [`unknown_names`]: that function refuses a *name* the
+/// The other half of "strict on structure" beside [`unknown_names`]: that function refuses a *name* the
 /// vocabulary does not know, this one refuses a *value* the name does not take. The walk follows the
 /// **vocabulary** tree, so a name it does not know is left to [`unknown_names`] rather than reported
 /// twice.
@@ -892,7 +893,7 @@ pub fn unknown_device_roles(tree: &Value) -> Vec<String> {
 /// The two realization keys (`via: <chip>`, `firmware: <what runs>`) may ride on any capability: they
 /// say which chip realizes it, not what the capability is.
 ///
-/// `tree` is a `capabilities:` or a `realized:` block — the same shape, which is what lets a chip and
+/// `tree` is a `capabilities:` or a `realized:` block — the same structure, which is what lets a chip and
 /// a board be checked by one function.
 pub fn malformed_capabilities(tree: &Value) -> Vec<String> {
     if tree.as_object().is_none() {
@@ -909,7 +910,7 @@ pub fn malformed_capabilities(tree: &Value) -> Vec<String> {
 ///
 /// At the top the level is the **category** level; below a name the vocabulary marks as a
 /// **grouping** ([`is_grouping`]) it is the name level again (`radio.ieee802154` → `zigbee`); below a
-/// leaf it is the shape, which [`validate_leaf`] checks. A name the vocabulary does not know is
+/// leaf it is the structure, which [`validate_leaf`] checks. A name the vocabulary does not know is
 /// skipped: refusing it is [`unknown_names`]' job.
 fn validate_level(declared: &Value, vocab: &Value, prefix: &str, out: &mut Vec<String>) {
     let Some(declared) = declared.as_object() else {
@@ -946,15 +947,15 @@ fn is_grouping(node: &Value) -> bool {
         .is_some_and(|map| !map.is_empty() && map.values().all(Value::is_object))
 }
 
-/// One declared capability against its vocabulary shape. The value has to be a mapping — a
+/// One declared capability against its vocabulary structure. The value has to be a mapping — a
 /// capability is presence *with its details*, never a bare boolean — and every property it states
-/// has to be one the shape names, with the shape's type. `via`/`firmware` are allowed on any
+/// has to be one the structure names, with the structure's type. `via`/`firmware` are allowed on any
 /// capability and are checked as strings.
-fn validate_leaf(path: &str, shape: &Value, value: &Value, out: &mut Vec<String>) {
+fn validate_leaf(path: &str, structure: &Value, value: &Value, out: &mut Vec<String>) {
     let Some(properties) = value.as_object() else {
         out.push(format!(
             "{path}: a capability is a mapping, not {}",
-            shape_type_name(value)
+            value_type_name(value)
         ));
         return;
     };
@@ -968,18 +969,18 @@ fn validate_leaf(path: &str, shape: &Value, value: &Value, out: &mut Vec<String>
             stated.insert(key.clone(), val.clone());
         }
     }
-    validate_properties(path, shape, &stated, out);
+    validate_properties(path, structure, &stated, out);
 }
 
-/// Stated properties against a shape node: `{}` takes none, `{ str: T }` takes any key with value
+/// Stated properties against a structure node: `{}` takes none, `{ str: T }` takes any key with value
 /// type `T`, and a set of named fields takes those fields, each of its type.
 fn validate_properties(
     at: &str,
-    shape: &Value,
+    structure: &Value,
     properties: &Map<String, Value>,
     out: &mut Vec<String>,
 ) {
-    let Some(fields) = shape.as_object() else {
+    let Some(fields) = structure.as_object() else {
         return;
     };
     if fields.is_empty() {
@@ -1012,7 +1013,7 @@ fn validate_properties(
     }
 }
 
-/// A value against one shape spec — a scalar type (`str`, `int`, `bool`, `float`), an `enum[...]`, a
+/// A value against one type spec — a scalar type (`str`, `int`, `bool`, `float`), an `enum[...]`, a
 /// list (`[T]`), or a nested block.
 fn validate_type(spec: &Value, value: &Value, at: &str, out: &mut Vec<String>) {
     match spec {
@@ -1091,7 +1092,7 @@ fn enum_options(spec: &str) -> Option<Vec<String>> {
 }
 
 /// What a declared value is, for the refusal that says a capability must be a mapping.
-fn shape_type_name(value: &Value) -> &'static str {
+fn value_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "a bool",
@@ -1142,7 +1143,7 @@ mod device_tests {
     }
 
     /// A **multi-role** device — the SHT20 is temperature *and* humidity — keeps both, in one entry.
-    /// This is the shape Phase 0 exists for: one part, several capabilities, one `Device` node with a
+    /// This is the case Phase 0 exists for: one part, several capabilities, one `Device` node with a
     /// `role` edge per capability.
     #[test]
     fn a_multi_role_device_keeps_every_role() {
@@ -1206,7 +1207,7 @@ mod device_tests {
         );
     }
 
-    /// `seeder_input` carries the devices in the shape the seeder writes: the name, the `roles` (the
+    /// `seeder_input` carries the devices in the structure the seeder writes: the name, the `roles` (the
     /// capabilities it *is*), and the rest as edge properties — and it names each role's capability node
     /// too, so a `role` edge never points at nothing even when the board omits the part from
     /// `realized:`.
@@ -1265,7 +1266,7 @@ mod device_tests {
 /// properties. What it is handed:
 ///
 /// * `capabilities` — every path the entry declares, as node names. A chip's `capabilities:` and a
-///   board's `realized:` are deliberately the same shape, so both contribute here.
+///   board's `realized:` are deliberately the same structure, so both contribute here.
 /// * `realizes` — a board's realization edges: the path, and the values written under it.
 /// * `provides` — a chip's capability edges: the path, and the silicon's own values under it — the
 ///   mirror of `realizes`, so the chip-side facts (`interface`, `cores`, `tops`, …) are stored too.
@@ -1283,7 +1284,7 @@ pub fn seeder_input(blocks: &Value) -> Value {
     let mut names: Vec<String> = Vec::new();
 
     // A chip's `capabilities:` is a **`provides`** list — the silicon's own values for each
-    // capability — beside the names it contributes. A board's `realized:` is the same shape on the
+    // capability — beside the names it contributes. A board's `realized:` is the same structure on the
     // other side of the ledger, which is why both go through `realizations`.
     if let Some(caps) = blocks.get("capabilities") {
         let provided = realizations(caps);
@@ -1609,14 +1610,14 @@ mod catalogue_tests {
 }
 
 #[cfg(test)]
-mod shape_tests {
+mod structure_tests {
     use super::*;
 
-    /// The shape rule the whole vocabulary is written around: `io.usb` takes `ports`/`role`, so
-    /// `{ device: true }` — the shape the board-capture model invented — is refused, and the refusal
+    /// The structure rule the whole vocabulary is written around: `io.usb` takes `ports`/`role`, so
+    /// `{ device: true }` — the fields the board-capture model invented — is refused, and the refusal
     /// names the properties that *are* allowed.
     #[test]
-    fn a_property_the_shape_does_not_name_is_refused() {
+    fn a_property_the_structure_does_not_name_is_refused() {
         let block = serde_json::json!({ "io": { "usb": { "device": true } } });
         let refusals = malformed_capabilities(&block);
         assert_eq!(refusals.len(), 1, "{refusals:?}");
@@ -1664,11 +1665,11 @@ mod shape_tests {
         );
     }
 
-    /// Every shape the shipped catalogue actually writes validates — the reference the validator has
-    /// to be true to. `{}` is a capability with no properties, `via:` rides on any of them, and a
-    /// nested map-valued property (`tops`) and a list (`bands`) are properties of the shape.
+    /// Every structure the shipped catalogue actually writes validates — the reference the validator
+    /// has to be true to. `{}` is a capability with no properties, `via:` rides on any of them, and a
+    /// nested map-valued property (`tops`) and a list (`bands`) are properties of the capability.
     #[test]
-    fn the_catalogue_shapes_validate() {
+    fn the_catalogue_structures_validate() {
         let board = serde_json::json!({
             "media": {
                 "display": { "interface": "spi" },
@@ -1704,7 +1705,7 @@ mod shape_tests {
         assert_eq!(malformed_capabilities(&chip), Vec::<String>::new());
     }
 
-    /// An unknown **name** is not a shape refusal: [`unknown_names`] owns it, and the two checks
+    /// An unknown **name** is not a structure refusal: [`unknown_names`] owns it, and the two checks
     /// must not report the same line twice.
     #[test]
     fn an_unknown_name_is_left_to_unknown_names() {
@@ -1713,13 +1714,13 @@ mod shape_tests {
         assert_eq!(unknown_names(&block), vec!["radio.wiffi"]);
     }
 
-    /// The catalogue the prompt hands the model: every path with its shape, so it can write
+    /// The catalogue the prompt hands the model: every path with its structure, so it can write
     /// `io.usb: { role: device }` rather than inventing `{ device: true }`. Every offered path is one
     /// the validator accepts, or a prompt would be teaching a refusal.
     #[test]
-    fn the_catalogue_carries_each_paths_shape() {
+    fn the_catalogue_carries_each_paths_structure() {
         let catalogue = capability_catalog();
-        let shape = |path: &str| {
+        let structure = |path: &str| {
             catalogue
                 .iter()
                 .find(|(p, _)| p == path)
@@ -1727,14 +1728,14 @@ mod shape_tests {
                 .unwrap_or_else(|| panic!("{path} is in the catalogue"))
         };
         assert_eq!(
-            shape("io.usb"),
+            structure("io.usb"),
             "{ ports: int, role: enum[host, device, otg] }"
         );
-        assert_eq!(shape("radio.wifi"), "{ bands: [str], standard: str }");
-        assert_eq!(shape("radio.ieee802154.zigbee"), "{}");
+        assert_eq!(structure("radio.wifi"), "{ bands: [str], standard: str }");
+        assert_eq!(structure("radio.ieee802154.zigbee"), "{}");
         // `ml` is the capability; `accelerator` is a *property* of it, and its nested `tops` map is
         // rendered in the `{ <name>: T }` notation.
-        let ml = shape("compute.ml");
+        let ml = structure("compute.ml");
         assert!(
             ml.contains(
                 "accelerator: { kind: enum[npu, vector-coprocessor, gpu], tops: { <name>: float } }"
@@ -1752,7 +1753,7 @@ mod shape_tests {
 mod overlay_tests {
     use super::*;
 
-    /// The rule table, row by row, on a grammar small enough to read: two shapes (`io.usb` with an
+    /// The rule table, row by row, on a grammar small enough to read: two capabilities (`io.usb` with an
     /// `enum[...]`, `io.buses` with both properties being costs), one **grouping**
     /// (`radio.ieee802154` → `zigbee`/`thread`), and one capability that takes no properties. Written
     /// here rather than loaded, so a row cannot start passing because the shipped vocabulary changed.
@@ -1772,7 +1773,7 @@ mod overlay_tests {
     }
 
     /// An overlay adds a category, adds a name, widens an `enum[...]` — and cannot retype a property,
-    /// cannot add one to a known shape, and cannot remove anything, because "forget this" has no
+    /// cannot add one to a known capability, and cannot remove anything, because "forget this" has no
     /// spelling here: absence is omission. An empty document is the grammar, not an empty grammar.
     #[test]
     fn an_overlay_adds_names_and_never_takes_one_away() {
@@ -1791,7 +1792,7 @@ mod overlay_tests {
 
         // A category the grammar does not have, with everything under it.
         assert_eq!(layered["categories"]["power"]["battery"]["charger"], "bool");
-        // A name under a category it does have, with its shape.
+        // A name under a category it does have, with its structure.
         assert_eq!(
             layered["categories"]["sensing"]["pressure"]["unit"],
             "enum[kpa, hpa]"
@@ -1818,7 +1819,7 @@ mod overlay_tests {
         );
 
         // The added names are *names* — the same walk a board's roles are resolved through. `io.buses`
-        // is, and `io.buses.i2c` is not: `i2c` is a property of the shape.
+        // is, and `io.buses.i2c` is not: `i2c` is a property of the capability.
         let paths = capability_paths(&layered["categories"]);
         assert!(paths.iter().any(|path| path == "io.buses"), "{paths:?}");
         assert!(
@@ -1848,16 +1849,16 @@ mod overlay_tests {
             Ok(grammar())
         );
 
-        // A retype is a change of shape, and the refusal names the path and the property.
+        // A retype is a change of structure, and the refusal names the path and the property.
         let retyped = serde_json::json!({ "categories": { "io": { "usb": { "ports": "str" } } } });
         let refusals = merged(&grammar(), &retyped).expect_err("a retype is not an addition");
         assert_eq!(refusals.len(), 1, "{refusals:?}");
         assert!(refusals[0].contains("io.usb.ports"), "{refusals:?}");
         assert!(refusals[0].contains("`int`"), "{refusals:?}");
 
-        // A property the grammar's shape does not name is the other half of the same rule.
+        // A property the grammar does not name is the other half of the same rule.
         let invented = serde_json::json!({ "categories": { "io": { "usb": { "speed": "str" } } } });
-        let refusals = merged(&grammar(), &invented).expect_err("the shape takes no `speed`");
+        let refusals = merged(&grammar(), &invented).expect_err("the capability takes no `speed`");
         assert!(
             refusals[0].contains("io.usb") && refusals[0].contains("`speed`"),
             "{refusals:?}"
@@ -1876,11 +1877,12 @@ mod overlay_tests {
         )
         .is_err());
 
-        // The same line from the other side: `io.usb` is a shape, so a file that states it as a block
+        // The same line from the other side: `io.usb` is a capability with fields, so a file that states it as a block
         // of names is refused rather than silently re-read as one.
         let regrouped =
             serde_json::json!({ "categories": { "io": { "usb": { "ports": { "x": "int" } } } } });
-        let refusals = merged(&grammar(), &regrouped).expect_err("usb is a shape, not a grouping");
+        let refusals = merged(&grammar(), &regrouped)
+            .expect_err("usb is a capability with fields, not a grouping");
         assert!(refusals[0].contains("io.usb"), "{refusals:?}");
     }
 }

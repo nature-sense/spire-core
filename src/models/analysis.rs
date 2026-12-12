@@ -73,9 +73,9 @@ pub struct GraphSymbol {
 }
 
 impl GraphSymbol {
-    /// Project an AST graph node onto the tool-facing symbol shape. Returns
+    /// Project an AST graph node onto the tool-facing symbol structure. Returns
     /// None for non-AST nodes so callers can filter cleanly.
-    /// Project an open `AttrNode` envelope onto the tool-facing symbol shape.
+    /// Project an open `AttrNode` envelope onto the tool-facing symbol structure.
     /// Returns None for non-AST discriminators.
     pub fn from_attr_node(attr: &crate::models::memory_graph::AttrNode) -> Option<Self> {
         let symbol_id = attr.id().to_string();

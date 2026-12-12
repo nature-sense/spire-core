@@ -5,7 +5,7 @@
 //! their own rather than beside the module.
 //!
 //! Not a preference — a measurement. The lib's unit tests run in one process and read the vocabulary
-//! from several threads at once (`the_catalogue_carries_each_paths_shape` takes a catalogue and then
+//! from several threads at once (`the_catalogue_carries_each_paths_structure` takes a catalogue and then
 //! asks [`is_known_path`] about every path in it), so an install landing between those two reads
 //! makes one test observe two grammars. Here the process holds only these two tests, which take a
 //! lock in turn, so what one installs cannot be what the other asserts about.
@@ -28,7 +28,7 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Puts the embedded grammar back on drop, so a name installed by one test cannot reach the next
-/// one's expectations — the shape `SeedDirGuard` uses for `$SPIRE_PLATFORM_DIR`.
+/// one's expectations — the structure `SeedDirGuard` uses for `$SPIRE_PLATFORM_DIR`.
 struct Restore;
 
 impl Drop for Restore {
@@ -39,7 +39,7 @@ impl Drop for Restore {
 
 /// The BMP280, through the door a person uses: `sensing.pressure` is **not** in the shipped
 /// vocabulary, so a board that declares the part is refused with the path named until the name is
-/// installed — and then accepted, with the shape the overlay states.
+/// installed — and then accepted, with the structure the overlay states.
 #[test]
 fn a_refused_overlay_installs_nothing_and_the_floor_stands() {
     let _exclusive = exclusive();
@@ -72,7 +72,7 @@ categories:
 }
 
 /// One tree, so an installed name reaches **every** reader at once: the validator, the picker's
-/// grouping, the prompt's catalogue (with its shape rendered) and the device-role check. That is what
+/// grouping, the prompt's catalogue (with its structure rendered) and the device-role check. That is what
 /// stops a picker offering what a validator refuses — the failure this phase's two seams would
 /// otherwise have to keep in sync by hand.
 #[test]
@@ -103,15 +103,15 @@ categories:
         sensing.1
     );
 
-    // The prompt gets the shape it must write, rendered in the same shorthand as the file.
+    // The prompt gets the structure it must write, rendered in the same shorthand as the file.
     let catalogue = capability_catalog();
-    let shape = catalogue
+    let structure = catalogue
         .iter()
         .find(|(path, _)| path == "sensing.pressure")
-        .map(|(_, shape)| shape.as_str());
-    assert_eq!(shape, Some("{ unit: enum[kpa, hpa] }"));
+        .map(|(_, structure)| structure.as_str());
+    assert_eq!(structure, Some("{ unit: enum[kpa, hpa] }"));
 
-    // Known, well-shaped, and refused in the shape's own terms — a name a person added is checked
+    // Known, well-structured, and refused in the structure's own terms — a name a person added is checked
     // exactly as strictly as one that shipped.
     assert_eq!(unknown_names(&bmp280), Vec::<String>::new());
     assert_eq!(malformed_capabilities(&bmp280), Vec::<String>::new());

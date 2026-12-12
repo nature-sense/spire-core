@@ -1,4 +1,4 @@
-# The **vocabulary** of board capabilities — the names and shapes a board's facts must use.
+# The **vocabulary** of board capabilities — the names and structures a board's facts must use.
 #
 # Not a board's facts: this is the grammar they are written in. It exists so that
 # `media.video.encode.h264` means the same thing on a bare-metal board and on a Linux SBC, and so
@@ -6,14 +6,14 @@
 # as "this board has none".
 #
 # Two rules, and they are the whole discipline:
-#   * **Strict on shape.** A capability that is the wrong shape is refused — a `tops` without a
-#     precision, a bare string where a mapping belongs.
+#   * **Strict on structure.** A capability whose fields do not match is refused — a `tops` without
+#     a precision, a bare string where a mapping belongs.
 #   * **Open on vocabulary.** A new name under a category is legal. This file records the ones
 #     that exist so an *unknown* name can be refused; adding a capability is appending a line
 #     here, never a change to the loader. An overlay in the application's config directory
 #     (`capabilities.yaml`, installed by `capability_vocabulary::install`) may add a name, an
-#     `enum[...]` option or a category to this one at runtime — and can never remove or re-shape
-#     what is written here, because this file is the floor.
+#     `enum[...]` option or a category to this one at runtime — and can never remove or change the
+#     structure of what is written here, because this file is the floor.
 #
 # Where a capability is written:
 #   * a **chip** declares what its silicon can do                     (`capabilities:`)
@@ -25,9 +25,9 @@
 # So a capability is never a bare boolean: **presence carries its own details, and absence is
 # omission** — which is what stops "has an NPU" and "has no NPU" from being the same silence.
 #
-# The shapes below are written in a readable shorthand (`str`, `int`, `bool`, `float`, a list, an
-# `enum[...]` of allowed spellings, a nested block). It fixes the *shape*; the validator that
-# enforces it is a separate piece.
+# The structures below are written in a readable shorthand (`str`, `int`, `bool`, `float`, a list,
+# an `enum[...]` of allowed spellings, a nested block). It fixes the *structure*; the validator
+# that enforces it is a separate piece.
 
 categories:
 
@@ -104,7 +104,7 @@ categories:
     emmc:        {}
     nvme:        { lanes: int }
     # The chip's own **flash-backed key/value store** — the "NVRAM" a small board actually has, where
-    # settings and counters survive a power cycle. An empty shape on purpose: there is no `interface`
+    # settings and counters survive a power cycle. An empty structure on purpose: there is no `interface`
     # and no address, because it is not a part on a wire but a region of the SoC's flash, reached
     # through the ESP-IDF runtime (`nvs_flash_init`) rather than a bus handle. Its own name beside
     # `nvme` because the two are different media: this is a key/value store on the chip's flash, that
@@ -132,7 +132,7 @@ categories:
     # device's `roles:` is what an application's `resources[].roles` resolves against.
     humidity:    {}
     # The BMM150 beside the BMI270: its own I2C address, a separate part, so its own name. Presence
-    # is the claim; there is no shape to state yet.
+    # is the claim; there are no fields to state yet.
     magnetometer: {}
     # Ambient light in lux: the VEML7700, and the LTR553's other half beside `proximity`. Its own
     # name rather than a property of `proximity` — one part can sense two different things, and a

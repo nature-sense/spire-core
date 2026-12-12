@@ -138,7 +138,7 @@ fn chip(id: &str, paths: &[&str]) -> serde_json::Value {
     })
 }
 
-/// The board, the C5 companion, and the P4 it is built around — the shape the registry actually
+/// The board, the C5 companion, and the P4 it is built around — the structure the registry actually
 /// produces, including the two cases that are easy to get wrong: a path declared by *both* the
 /// chip and the board (dedup), and a `via` that names the board's own chip (skipped, because an
 /// edge from a thing to itself says nothing).
@@ -180,15 +180,15 @@ fn registry() -> Vec<serde_json::Value> {
                     // The tautology case: a `via` naming the board itself. Skipped, not written.
                     {"capability": "compute.ml", "properties": {"via": "waveshare-esp32-p4-nano"}},
                 ],
-                // The shape `seeder_input` actually produces: `{chip, properties}` — the chip id as
+                // The structure `seeder_input` actually produces: `{chip, properties}` — the chip id as
                 // the edge's target, everything written beside it under `properties`.
                 "carries": [
                     {"chip": "esp32c5", "properties": {"role": "radio", "link": {"bus": "sdio"}}}
                 ],
-                // Wiring flattens to one entry per declared **function** — the shape `seeder_input`
+                // Wiring flattens to one entry per declared **function** — the structure `seeder_input`
                 // produces — for a `Pin` node and a `pins` edge each.
                 "pins": [{"function": "i2c", "properties": {"sda": "GPIO7"}}],
-                // And the parts the board carries, in the shape `seeder_input` produces: the name
+                // And the parts the board carries, in the structure `seeder_input` produces: the name
                 // for the `Device` node, the `roles` for the edges to the capabilities it *is*, and
                 // the rest (`part`, `bus`) for the `devices` edge's values. Every role is already a
                 // declared capability, so the `role` edges point at nodes that exist — including the
@@ -298,7 +298,7 @@ async fn bootstrap_seeds_capability_nodes_and_edges() {
 
     // The predicate is the edge's meaning and must survive the reader **named**: an edge that
     // reads back as `Unknown` exists but cannot be asked for, and a capability graph whose edges
-    // are findable only by shape is not one you can query for "what provides this".
+    // are findable only by structure is not one you can query for "what provides this".
     let kinds: std::collections::BTreeSet<String> = board_edges
         .iter()
         .map(|e| format!("{:?}", e.edge_type))
@@ -344,7 +344,7 @@ async fn capability_values_are_stored_on_the_edges() {
     );
 
     // Chip -provides-> capability, carrying the silicon's own values, and reading back **named** so
-    // it can be asked for by kind rather than found by shape.
+    // it can be asked for by kind rather than found by structure.
     let chip_edges = edges_of(&tx, "esp32p4").await;
     let provides =
         props_of(&chip_edges, "esp32p4", "compute.ml").expect("esp32p4 provides compute.ml");
@@ -447,7 +447,7 @@ async fn wiring_is_its_own_node_and_edge() {
 /// declared name (board-scoped, so `display` on two boards is two parts), a `devices` edge from the
 /// board carrying the part's own values (`part`, `bus`), and a `role` edge from the device to **each**
 /// capability it *is* — one per role, so a multi-role part is one node with several edges. Both edge
-/// kinds must read back **named** — an edge findable only by shape is not one a caller can ask for —
+/// kinds must read back **named** — an edge findable only by structure is not one a caller can ask for —
 /// and a `role` edge must land on a capability node that exists, since the read side resolves an
 /// application's `resources:` through it.
 #[tokio::test]
@@ -616,7 +616,7 @@ async fn store_edge(
 /// predicate can be named: a caller-defined vocabulary is written as `Custom` on purpose. The store
 /// keeps such a predicate in the edge's GQL **label** — the one place the writer puts it — so the
 /// reader that turns a label back into a type has to be the writer's inverse, or the edge survives
-/// as a shape while losing the only thing it means.
+/// as a structure while losing the only thing it means.
 ///
 /// Asserted against a real store, because a double hands back whatever it was given and so cannot
 /// lose a predicate. Every arm is pinned here — the unnamed predicate, its sibling, and the spelling

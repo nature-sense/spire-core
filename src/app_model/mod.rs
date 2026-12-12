@@ -34,7 +34,7 @@
 //!   here as the ESP-IDF **superset** so both apps share one type; every ESP-only
 //!   field is `#[serde(default)]`.
 //! - [`capability_vocabulary`] — the board-capability **vocabulary** (names and
-//!   shapes a board's facts must use), embedded from the `capabilities.yaml` that
+//!   structures a board's facts must use), embedded from the `capabilities.yaml` that
 //!   sits beside it. Byte-identical across both apps but for an ESP-only test, so
 //!   it moved here as the shared superset.
 //!
