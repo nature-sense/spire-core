@@ -82,6 +82,17 @@ const PROP_WEIGHT: &str = "weight";
 /// Property key for the config value.
 const PROP_CONFIG_VALUE: &str = "config_value";
 
+/// Property a `Platform` node carries the catalogue schema it was written under — see
+/// [`PLATFORM_CATALOGUE_SCHEMA`].
+const PLATFORM_SCHEMA_PROP: &str = "catalogue_schema";
+/// The catalogue schema [`MemoryGraphActor::store_platform_entry`] stamps on every entry it writes.
+///
+/// A `Platform` node **without** this marker was written by the file-derived seeder that came
+/// before: a projection of a YAML file, holding a flat property map and no capability blocks. That
+/// is what lets a seed tell an entry it may rewrite from the record it must leave alone. v2 is the
+/// graph as the record — the node carries the entry's `blocks`, its `provenance`, its display name.
+const PLATFORM_CATALOGUE_SCHEMA: i64 = 2;
+
 /// Convert a `RelationshipType` to a valid GQL edge label string.
 ///
 /// Unit variants (e.g. `HasDecision`) are serialized via serde and trimmed of
@@ -332,11 +343,7 @@ pub enum MemoryGraphMessage {
     },
 
     // ── Platform Config Storage ─────────────────────────
-    /// Seed the graph with platform definitions from the platform registry.
-    /// Each element is `{ "id", "name", "properties": {flat map} }` — the
-    /// caller owns the platform YAML schema; the graph stores
-    /// the nodes generically.
-    /// Seed the platform nodes from the registry the caller passes in. Each entry is
+    /// Import platform definitions from the catalogue files the caller read. Each entry is
     /// `{ "id", "name", "properties": {flat map} }`, and an entry may also carry a
     /// `"capability_blocks"` key: the entry's declared capabilities, **already flattened** into
     /// `capabilities` (node names), `realizes` (boards) and `provides` (chips) and `carries` (edges,
@@ -345,16 +352,36 @@ pub enum MemoryGraphMessage {
     /// caller depends on this crate, so this handler cannot walk their tree and is a **writer**
     /// by construction.
     ///
-    /// The capability nodes and edges belong here, beside the platform nodes, and must be deleted
-    /// first for the same reason those are: the graph has to mirror the registry on every startup.
-    /// An edited board whose old capabilities survived would be verified against a graph that no
-    /// longer matches it — and a verifier reading a stale truth is worse than one with no truth,
-    /// because it is confidently wrong.
+    /// **Create-if-missing, and nothing is deleted.** The graph is the catalogue; a seed is an
+    /// import of files that used to be the master, so an entry the graph already holds under the
+    /// current schema is the record and is left exactly as it is. The one entry a seed may rewrite
+    /// is a legacy one — a node written before the graph was the record, which carries no schema
+    /// marker and no capability blocks of its own ([`PLATFORM_CATALOGUE_SCHEMA`]). That is also why
+    /// no capability, pin or device node is thrown away up front: a capability is shared by every
+    /// entry that declares it, so deleting one would take a *live* entry's edges with it.
     ///
-    /// Full spec, including the test that defines done: the seeder spec on the caller
-    /// side ("The seeder, specified").
+    /// For a single entry's edit there is [`MemoryGraphMessage::UpsertPlatform`], which replaces
+    /// exactly one entry through the same writer.
     BootstrapPlatforms {
         platforms: Vec<serde_json::Value>,
+        reply_to: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    /// Write **one** catalogue entry — its node, the capability nodes it names and the edges that
+    /// carry what it declares — replacing whatever the graph held for that id.
+    ///
+    /// The payload is one element of [`BootstrapPlatforms`]'s list (`{ "id", "name", "properties":
+    /// {flat map}, "capability_blocks": <flattened> }`). This is the catalogue's single-entry write:
+    /// a capture (`platform/write`), a board's picture (`platform/set_image`) — as
+    /// `BootstrapPlatforms` is its import from files. The entry's own nodes are removed first
+    /// (`remove_platform_entry`), so a rewrite cannot leave a pin, a part or an edge the entry no
+    /// longer declares; capability nodes, being shared, are ensured rather than rewritten.
+    ///
+    /// The one thing this handler does **not** clean is a `via` edge (capability → chip) the entry
+    /// declared before and no longer does: an edge does not record which entry declared it, so the
+    /// caller that knows the declarations reconciles it
+    /// (`spire_esp32::platform_write::publish`).
+    UpsertPlatform {
+        platform: serde_json::Value,
         reply_to: tokio::sync::oneshot::Sender<Result<()>>,
     },
     /// Get all platform definitions from the graph as generic JSON nodes
@@ -1215,6 +1242,380 @@ impl MemoryGraphActor {
     /// JSON-encoded string (the only scalar type the parser accepts), so a nested value like `tops`
     /// or `link` survives. `parse_edge_from_row` reads every non-metadata key back into
     /// `GraphEdge.properties`, so these are exactly the values a caller queries the edge for.
+    /// Whether the graph holds a `Platform` node for `id`, and whether it was written under the
+    /// current catalogue schema.
+    ///
+    /// `None` — the graph holds no such entry. `Some(true)` — this writer stamped it
+    /// ([`PLATFORM_SCHEMA_PROP`]), so it is the record and a seed leaves it alone. `Some(false)` — it
+    /// was written by the file-derived seeder that came before, which stamped nothing: that node is
+    /// a projection of a file, and the seed may rewrite it.
+    fn platform_entry_holds(&self, id: &str) -> Option<bool> {
+        let node = self
+            .query_attr_nodes(Some("Platform"), None, None, None)
+            .into_iter()
+            .find(|n| n.id == id)?;
+        let schema = node
+            .properties
+            .get(PLATFORM_SCHEMA_PROP)
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
+            .unwrap_or(0);
+        Some(schema >= PLATFORM_CATALOGUE_SCHEMA)
+    }
+
+    /// Remove a catalogue entry's **own** nodes so it can be written again with nothing left over:
+    /// the platform node (its `realizes`, `provides`, `carries`, `pins` and `devices` edges go with
+    /// it — `DETACH DELETE`) and the board-scoped `Pin`/`Device` nodes, whose ids carry the entry's
+    /// id as a prefix, together with the `pins`, `devices` and `role` edges out of them.
+    ///
+    /// The `Capability` nodes are deliberately **not** removed: a capability is identity only and
+    /// shared by every entry that declares it, so deleting one would take another entry's edges with
+    /// it. The one edge of a declaration that does not hang off the entry's own node is `via`
+    /// (capability → chip); a stale one is reconciled by the caller that knows which entry declared
+    /// what — `spire_esp32::platform_write::publish`.
+    fn remove_platform_entry(&self, id: &str) -> Result<()> {
+        self.delete_node_via_gql(id)?;
+        for (node_type, prefix) in [
+            ("Pin", format!("{id}/pins/")),
+            ("Device", format!("{id}/devices/")),
+        ] {
+            for node in self.query_attr_nodes(Some(node_type), None, None, None) {
+                if node.id.starts_with(&prefix) {
+                    self.delete_node_via_gql(&node.id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write one catalogue entry: its `Platform` node and then the declarations that hang off it —
+    /// a `Capability` node per path it names, and the edges `realizes`, `via`, `provides`, `carries`,
+    /// `pins` and `devices`, with a node of its own for each pin function and each part.
+    ///
+    /// The entry is the `BootstrapPlatforms` shape — `{ "id", "name", "properties": {flat map} }`
+    /// plus the flattened `capability_blocks` — so the whole-catalogue import and the single-entry
+    /// write store an entry through the same pair of functions.
+    fn store_platform_entry(&self, p: &serde_json::Value) -> Result<()> {
+        self.store_platform_node(p)?;
+        self.store_platform_declarations(p)
+    }
+
+    /// Write a catalogue entry's **node** — the entry itself, with the catalogue schema stamped on
+    /// it (a node without the marker was written by the file-derived seeder, which is what lets a
+    /// seed tell an entry it may rewrite from the record it must leave alone).
+    ///
+    /// Split from [`Self::store_platform_declarations`] because an edge can only be written between
+    /// two nodes that exist: the import writes every entry's node first, then every entry's edges,
+    /// so a board's `via` edge finds its chip whatever order the catalogue listed them in. A
+    /// single-entry write has both halves at once, its chip being an entry the graph already holds.
+    fn store_platform_node(&self, p: &serde_json::Value) -> Result<()> {
+        let id = p
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if id.is_empty() {
+            return Ok(());
+        }
+        let name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut props: HashMap<String, serde_json::Value> = p
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        props.insert(
+            PLATFORM_SCHEMA_PROP.to_string(),
+            serde_json::json!(PLATFORM_CATALOGUE_SCHEMA),
+        );
+        let now = Utc::now();
+        let attr = AttrNode {
+            // Stable id = platform id (rpi5, rock3c, …): a rewrite keeps the UUID a relationship
+            // points at, so an edge can never be left naming a node that no longer exists.
+            id: id.clone(),
+            node_type: "Platform".to_string(),
+            subtype: None,
+            name: id.clone(),
+            description: Some(name),
+            properties: props,
+            embedding_id: None,
+            created_at: now,
+            updated_at: now,
+            version: 1,
+        };
+        self.store_attr_node_via_gql(&attr, None)?;
+        Ok(())
+    }
+
+    /// Write what a catalogue entry **declares**: a `Capability` node per path it names, and the
+    /// edges that carry it — `realizes`, `via`, `provides`, `carries`, `pins` and `devices`, with a
+    /// node of its own for each pin function and each part.
+    ///
+    /// Every node an edge points at has to exist before the edge is written: the entry's own node
+    /// (written by [`Self::store_platform_node`] just before), the chips it names, and the
+    /// capabilities it realizes or provides — those are **ensured here**, before any edge, so a
+    /// capability shared with an entry written earlier is reused rather than duplicated.
+    fn store_platform_declarations(&self, p: &serde_json::Value) -> Result<()> {
+        let id = p
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if id.is_empty() {
+            return Ok(());
+        }
+        let Some(blocks) = p.get("capability_blocks").filter(|b| b.is_object()) else {
+            return Ok(());
+        };
+        let board_id = id.as_str();
+
+        // One node per capability path, **ensured and never re-inserted**. A capability is identity
+        // only and shared by every entry that declares it (`media.display` on the P4 *and* on the
+        // P4-Nano), and the store does not dedup for us: storing the same id twice yields two
+        // nodes, which leaves one capability in the graph twice and makes every edge to it
+        // ambiguous (which of the two does `realizes` point at?). Reading which paths the graph
+        // already holds makes "one node per path" true by construction rather than true by luck of
+        // which entry was written last.
+        let held: std::collections::HashSet<String> = self
+            .query_attr_nodes(Some("Capability"), None, None, None)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        let now = Utc::now();
+        for path in blocks
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
+            if held.contains(path) {
+                continue;
+            }
+            let attr = AttrNode {
+                // Keyed by the path: a capability is named by its place in the vocabulary, and the
+                // registry's paths are already the graph's ids.
+                id: path.to_string(),
+                node_type: "Capability".to_string(),
+                subtype: None,
+                name: path.to_string(),
+                description: None,
+                properties: HashMap::new(),
+                embedding_id: None,
+                created_at: now,
+                updated_at: now,
+                version: 1,
+            };
+            self.store_attr_node_via_gql(&attr, None)?;
+        }
+
+        // A board **realizes** a capability, and carries the board's own values for
+        // it (`interface`, …) on the edge. `via` is excluded: it names the *chip*,
+        // which is the separate `via` edge below, not a fact about the realization.
+        for edge in blocks
+            .get("realizes")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(path) = edge.get("capability").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let mut props = edge
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            props.remove("via");
+            self.store_capability_edge_via_gql(board_id, "realizes", path, &props)?;
+        }
+        // The chip that realizes each capability, when the block names one: an edge to
+        // a *platform* node that already exists (every entry's node is written before any
+        // edge, so the chip is there whatever order the catalogue listed it in), not to a
+        // string. A capability the host realizes itself - `via: esp32p4` on an esp32p4
+        // board - would be an edge from a thing to itself, which says nothing, so it is
+        // skipped rather than written. The edge is topology: the chip's own values are
+        // its `provides` edges below, not a property of this one.
+        for edge in blocks
+            .get("realizes")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(path) = edge.get("capability").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let via = edge
+                .get("properties")
+                .and_then(|p| p.get("via"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if !via.is_empty() && via != board_id {
+                self.store_capability_edge_via_gql(path, "via", via, &serde_json::Map::new())?;
+            }
+        }
+        // The silicon a board carries *beside* its host. A companion is a platform
+        // node like any other, which is the whole reason an ESP32-C6 can be a chip on
+        // a board rather than a second board - and everything written beside it
+        // (`role`, `link`, `firmware`) is stored on the edge, minus the `chip` id,
+        // which is the edge's endpoint.
+        for companion in blocks
+            .get("carries")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(chip) = companion.get("chip").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            // `seeder_input` hands the companion as `{chip, properties}`, so its
+            // values live under `properties` — reading the whole entry would store a
+            // nested `properties` blob on the edge instead of `role`/`link`/…, and
+            // the read side would hand that blob straight back.
+            let props = companion
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            self.store_capability_edge_via_gql(board_id, "carries", chip, &props)?;
+        }
+        // And what a *chip* provides: its `capabilities:` values, on a `provides`
+        // edge the other way (chip -> capability). This is the chip-side half of the
+        // resolved profile, and the reason a capability node is identity only: the
+        // same `media.camera` is `mipi-csi` here and `parallel` on a board, so the
+        // values live on the edge that says who is claiming it.
+        for provided in blocks
+            .get("provides")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(path) = provided.get("capability").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let props = provided
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            self.store_capability_edge_via_gql(board_id, "provides", path, &props)?;
+        }
+        // And the board's **wiring**: one `Pin` node per declared function — the node
+        // is the *function* (`led`, `grove.a`) and the edge carries the assignment —
+        // so a pin is a graph fact like a capability, not a blob on the board. The id
+        // is board-scoped: `led` on two boards is two functions, never one.
+        for pin in blocks
+            .get("pins")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(function) = pin.get("function").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let pin_id = format!("{board_id}/pins/{function}");
+            let now = Utc::now();
+            let attr = AttrNode {
+                id: pin_id.clone(),
+                node_type: "Pin".to_string(),
+                subtype: None,
+                name: function.to_string(),
+                description: None,
+                properties: HashMap::new(),
+                embedding_id: None,
+                created_at: now,
+                updated_at: now,
+                version: 1,
+            };
+            self.store_attr_node_via_gql(&attr, None)?;
+
+            let props = pin
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            self.store_capability_edge_via_gql(board_id, "pins", &pin_id, &props)?;
+        }
+        // And the board's **parts**: one `Device` node per declared `devices:` name —
+        // the name an application's `resources:` refers to — with a `devices` edge from
+        // the board carrying the part's own values (`part`, `bus`, `address`), and a
+        // `role` edge from the device to each capability it *is* (`media.display`, or
+        // both `sensing.temperature` and `sensing.humidity` for an SHT20). The role
+        // nodes already exist: `seeder_input` names every device role as a capability,
+        // so a `role` edge never points at nothing. The id is board-scoped, like a
+        // pin's: `display` on two boards is two parts, never one.
+        for device in blocks
+            .get("devices")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = device.get("device").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let device_id = format!("{board_id}/devices/{name}");
+            let now = Utc::now();
+            let attr = AttrNode {
+                id: device_id.clone(),
+                node_type: "Device".to_string(),
+                subtype: None,
+                name: name.to_string(),
+                description: None,
+                properties: HashMap::new(),
+                embedding_id: None,
+                created_at: now,
+                updated_at: now,
+                version: 1,
+            };
+            self.store_attr_node_via_gql(&attr, None)?;
+
+            let props = device
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            self.store_capability_edge_via_gql(board_id, "devices", &device_id, &props)?;
+
+            // The capabilities the part *is*: one `role` edge per name, so a multi-role
+            // part (the SHT20 is temperature *and* humidity) is one node with an edge to
+            // each capability. A role edge carries no values of its own — the part's
+            // values ride the `devices` edge, and a capability node is identity only, so
+            // the same `media.display` is one node shared by every board that declares
+            // it. The legacy scalar `role:` is accepted too, so a payload written before
+            // the multi-role structure still seeds.
+            let roles: Vec<String> = device
+                .get("roles")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .or_else(|| {
+                    device
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .map(|role| vec![role.to_string()])
+                })
+                .unwrap_or_default();
+            for role in roles {
+                self.store_capability_edge_via_gql(
+                    &device_id,
+                    "role",
+                    &role,
+                    &serde_json::Map::new(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn store_capability_edge_via_gql(
         &self,
         from_uuid: &str,
@@ -3148,338 +3549,62 @@ impl Actor for MemoryGraphActor {
                 reply_to,
             } => {
                 let result = (|| -> Result<()> {
-                    let graph_db = self
-                        .graph_db
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("GraphDb not initialized"))?;
-                    let actor = &*self;
-
-                    // Delete all existing Platform nodes so the graph mirrors
-                    // the registry exactly on every startup.
-                    let _ = graph_db.execute_gql_write(
-                        "MATCH (n:SpireNode) WHERE n.node_type = 'Platform' DETACH DELETE n",
-                    );
-
+                    // **Create-if-missing.** An entry the graph already holds under the current
+                    // catalogue schema is the record; a seed is an *import*, so it writes only what
+                    // the graph does not have yet and never clobbers an entry that was edited. The
+                    // delete-everything seed this replaces made the file the master and silently
+                    // discarded every graph-side edit on the next start.
+                    let mut to_write: Vec<&serde_json::Value> = Vec::new();
                     for p in &platforms {
-                        let id = p
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
+                        let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                         if id.is_empty() {
                             continue;
                         }
-                        let name = p
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let props: HashMap<String, serde_json::Value> = p
-                            .get("properties")
-                            .and_then(|v| v.as_object())
-                            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            .unwrap_or_default();
-                        let now = Utc::now();
-                        let attr = AttrNode {
-                            // Stable id = platform id (rpi5, rock3c, …) so the
-                            // node survives bootstrap re-syncs without churning
-                            // UUIDs.
-                            id: id.clone(),
-                            node_type: "Platform".to_string(),
-                            subtype: None,
-                            name: id.clone(),
-                            description: Some(name.clone()),
-                            properties: props,
-                            embedding_id: None,
-                            created_at: now,
-                            updated_at: now,
-                            version: 1,
-                        };
-                        actor.store_attr_node_via_gql(&attr, None)?;
+                        match self.platform_entry_holds(id) {
+                            // Held under the current schema: the record, left alone.
+                            Some(true) => continue,
+                            // Held, but written by the file-derived seeder that stamped no schema:
+                            // a projection of a file, rewritten once so its capability blocks,
+                            // provenance and display name become facts the graph holds itself.
+                            Some(false) => self.remove_platform_entry(id)?,
+                            None => {}
+                        }
+                        to_write.push(p);
                     }
-
-                    // The **capability** nodes and edges, from the flattened blocks the caller
-                    // attaches as `capability_blocks` (see this message's doc). Deleted first, for the
-                    // same reason the platform nodes are: the graph has to mirror the registry, and a
-                    // board whose old capabilities survived would be verified against a graph that no
-                    // longer matches it - a stale truth, which is worse than none because it is
-                    // confidently wrong.
-                    let _ = graph_db.execute_gql_write(
-                        "MATCH (n:SpireNode) WHERE n.node_type = 'Capability' DETACH DELETE n",
-                    );
-                    // The **pin** nodes the same way: wiring is board facts with a node of its own
-                    // (`Pin`, one per declared function), so they mirror the registry too.
-                    let _ = graph_db.execute_gql_write(
-                        "MATCH (n:SpireNode) WHERE n.node_type = 'Pin' DETACH DELETE n",
-                    );
-                    // And the **device** nodes: a board's parts are board facts with a node of their
-                    // own (`Device`, one per `devices:` name), so they mirror the registry too.
-                    let _ = graph_db.execute_gql_write(
-                        "MATCH (n:SpireNode) WHERE n.node_type = 'Device' DETACH DELETE n",
-                    );
-                    // One node per capability path, **deduped in-process before writing**. The same
-                    // path is declared by a chip *and* by the board built on it - `media.display` on
-                    // the P4 and on the P4-Nano - and the store does not dedup for us: storing the
-                    // same id twice yields two nodes. That leaves one capability in the graph twice
-                    // and makes every edge to it ambiguous (which of the two does `realizes` point
-                    // at?), so collecting first makes "one node per path" true by construction rather
-                    // than true by luck of which entry was written last.
-                    let paths: std::collections::BTreeSet<&str> = platforms
-                        .iter()
-                        .filter_map(|p| p.get("capability_blocks"))
-                        .flat_map(|b| {
-                            b.get("capabilities")
-                                .and_then(|v| v.as_array())
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|v| v.as_str())
-                        })
-                        .collect();
-                    let now = Utc::now();
-                    for path in &paths {
-                        let attr = AttrNode {
-                            // Keyed by the path: a capability is named by its place in the
-                            // vocabulary, and the registry's paths are already the graph's ids.
-                            id: path.to_string(),
-                            node_type: "Capability".to_string(),
-                            subtype: None,
-                            name: path.to_string(),
-                            description: None,
-                            properties: HashMap::new(),
-                            embedding_id: None,
-                            created_at: now,
-                            updated_at: now,
-                            version: 1,
-                        };
-                        actor.store_attr_node_via_gql(&attr, None)?;
+                    // Nodes first, then the declarations: an edge can only be written between two
+                    // nodes that exist, and a board's `via` edge names its chip — which the store
+                    // may be listing after the board, not before it.
+                    for p in &to_write {
+                        self.store_platform_node(p)?;
                     }
-                    for p in &platforms {
-                        let Some(blocks) = p.get("capability_blocks").filter(|b| b.is_object())
-                        else {
-                            continue;
-                        };
-                        let board_id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-
-                        // A board **realizes** a capability, and carries the board's own values for
-                        // it (`interface`, …) on the edge. `via` is excluded: it names the *chip*,
-                        // which is the separate `via` edge below, not a fact about the realization.
-                        for edge in blocks
-                            .get("realizes")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            let Some(path) = edge.get("capability").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            let mut props = edge
-                                .get("properties")
-                                .and_then(|v| v.as_object())
-                                .cloned()
-                                .unwrap_or_default();
-                            props.remove("via");
-                            actor.store_capability_edge_via_gql(
-                                board_id, "realizes", path, &props,
-                            )?;
-                        }
-                        // The chip that realizes each capability, when the block names one: an edge to
-                        // a *platform* node that already exists (the chips were seeded above), not to a
-                        // string. A capability the host realizes itself - `via: esp32p4` on an esp32p4
-                        // board - would be an edge from a thing to itself, which says nothing, so it is
-                        // skipped rather than written. The edge is topology: the chip's own values are
-                        // its `provides` edges below, not a property of this one.
-                        for edge in blocks
-                            .get("realizes")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            let Some(path) = edge.get("capability").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            let via = edge
-                                .get("properties")
-                                .and_then(|p| p.get("via"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            if !via.is_empty() && via != board_id {
-                                actor.store_capability_edge_via_gql(
-                                    path,
-                                    "via",
-                                    via,
-                                    &serde_json::Map::new(),
-                                )?;
-                            }
-                        }
-                        // The silicon a board carries *beside* its host. A companion is a platform
-                        // node like any other, which is the whole reason an ESP32-C6 can be a chip on
-                        // a board rather than a second board - and everything written beside it
-                        // (`role`, `link`, `firmware`) is stored on the edge, minus the `chip` id,
-                        // which is the edge's endpoint.
-                        for companion in blocks
-                            .get("carries")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            let Some(chip) = companion.get("chip").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            // `seeder_input` hands the companion as `{chip, properties}`, so its
-                            // values live under `properties` — reading the whole entry would store a
-                            // nested `properties` blob on the edge instead of `role`/`link`/…, and
-                            // the read side would hand that blob straight back.
-                            let props = companion
-                                .get("properties")
-                                .and_then(|v| v.as_object())
-                                .cloned()
-                                .unwrap_or_default();
-                            actor
-                                .store_capability_edge_via_gql(board_id, "carries", chip, &props)?;
-                        }
-                        // And what a *chip* provides: its `capabilities:` values, on a `provides`
-                        // edge the other way (chip -> capability). This is the chip-side half of the
-                        // resolved profile, and the reason a capability node is identity only: the
-                        // same `media.camera` is `mipi-csi` here and `parallel` on a board, so the
-                        // values live on the edge that says who is claiming it.
-                        for provided in blocks
-                            .get("provides")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            let Some(path) = provided.get("capability").and_then(|v| v.as_str())
-                            else {
-                                continue;
-                            };
-                            let props = provided
-                                .get("properties")
-                                .and_then(|v| v.as_object())
-                                .cloned()
-                                .unwrap_or_default();
-                            actor.store_capability_edge_via_gql(
-                                board_id, "provides", path, &props,
-                            )?;
-                        }
-                        // And the board's **wiring**: one `Pin` node per declared function — the node
-                        // is the *function* (`led`, `grove.a`) and the edge carries the assignment —
-                        // so a pin is a graph fact like a capability, not a blob on the board. The id
-                        // is board-scoped: `led` on two boards is two functions, never one.
-                        for pin in blocks
-                            .get("pins")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            let Some(function) = pin.get("function").and_then(|v| v.as_str())
-                            else {
-                                continue;
-                            };
-                            let pin_id = format!("{board_id}/pins/{function}");
-                            let now = Utc::now();
-                            let attr = AttrNode {
-                                id: pin_id.clone(),
-                                node_type: "Pin".to_string(),
-                                subtype: None,
-                                name: function.to_string(),
-                                description: None,
-                                properties: HashMap::new(),
-                                embedding_id: None,
-                                created_at: now,
-                                updated_at: now,
-                                version: 1,
-                            };
-                            actor.store_attr_node_via_gql(&attr, None)?;
-
-                            let props = pin
-                                .get("properties")
-                                .and_then(|v| v.as_object())
-                                .cloned()
-                                .unwrap_or_default();
-                            actor
-                                .store_capability_edge_via_gql(board_id, "pins", &pin_id, &props)?;
-                        }
-                        // And the board's **parts**: one `Device` node per declared `devices:` name —
-                        // the name an application's `resources:` refers to — with a `devices` edge from
-                        // the board carrying the part's own values (`part`, `bus`, `address`), and a
-                        // `role` edge from the device to each capability it *is* (`media.display`, or
-                        // both `sensing.temperature` and `sensing.humidity` for an SHT20). The role
-                        // nodes already exist: `seeder_input` names every device role as a capability,
-                        // so a `role` edge never points at nothing. The id is board-scoped, like a
-                        // pin's: `display` on two boards is two parts, never one.
-                        for device in blocks
-                            .get("devices")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            let Some(name) = device.get("device").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            let device_id = format!("{board_id}/devices/{name}");
-                            let now = Utc::now();
-                            let attr = AttrNode {
-                                id: device_id.clone(),
-                                node_type: "Device".to_string(),
-                                subtype: None,
-                                name: name.to_string(),
-                                description: None,
-                                properties: HashMap::new(),
-                                embedding_id: None,
-                                created_at: now,
-                                updated_at: now,
-                                version: 1,
-                            };
-                            actor.store_attr_node_via_gql(&attr, None)?;
-
-                            let props = device
-                                .get("properties")
-                                .and_then(|v| v.as_object())
-                                .cloned()
-                                .unwrap_or_default();
-                            actor.store_capability_edge_via_gql(
-                                board_id, "devices", &device_id, &props,
-                            )?;
-
-                            // The capabilities the part *is*: one `role` edge per name, so a multi-role
-                            // part (the SHT20 is temperature *and* humidity) is one node with an edge to
-                            // each capability. A role edge carries no values of its own — the part's
-                            // values ride the `devices` edge, and a capability node is identity only, so
-                            // the same `media.display` is one node shared by every board that declares
-                            // it. The legacy scalar `role:` is accepted too, so a payload written before
-                            // the multi-role structure still seeds.
-                            let roles: Vec<String> = device
-                                .get("roles")
-                                .and_then(|v| v.as_array())
-                                .map(|list| {
-                                    list.iter()
-                                        .filter_map(|v| v.as_str())
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .or_else(|| {
-                                    device
-                                        .get("role")
-                                        .and_then(|v| v.as_str())
-                                        .map(|role| vec![role.to_string()])
-                                })
-                                .unwrap_or_default();
-                            for role in roles {
-                                actor.store_capability_edge_via_gql(
-                                    &device_id,
-                                    "role",
-                                    &role,
-                                    &serde_json::Map::new(),
-                                )?;
-                            }
-                        }
+                    for p in &to_write {
+                        self.store_platform_declarations(p)?;
                     }
                     self.schedule_snapshot();
                     info!(
-                        "BootstrapPlatforms: stored {} platform definitions",
-                        self.query_attr_nodes(Some("Platform"), None, None, None)
-                            .len()
+                        "BootstrapPlatforms: wrote {} of {} catalogue entries (the graph already held the rest)",
+                        to_write.len(),
+                        platforms.len()
                     );
+                    Ok(())
+                })();
+                let _ = reply_to.send(result);
+            }
+            MemoryGraphMessage::UpsertPlatform { platform, reply_to } => {
+                let result = (|| -> Result<()> {
+                    let id = platform
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if id.is_empty() {
+                        anyhow::bail!("UpsertPlatform: the entry carries no `id`");
+                    }
+                    // **Replace, not accumulate**: the entry's own nodes go first, so a rewrite
+                    // cannot leave a pin, a part or an edge the entry no longer declares.
+                    self.remove_platform_entry(&id)?;
+                    self.store_platform_entry(&platform)?;
+                    self.schedule_snapshot();
                     Ok(())
                 })();
                 let _ = reply_to.send(result);

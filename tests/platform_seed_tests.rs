@@ -2,7 +2,8 @@
 // Copyright (c) 2026 NatureSense
 
 //! End-to-end test for the platform/capability seeder
-//! (`MemoryGraphMessage::BootstrapPlatforms`).
+//! (`MemoryGraphMessage::BootstrapPlatforms`) and the single-entry write
+//! (`MemoryGraphMessage::UpsertPlatform`).
 //!
 //! The seeder is a **writer by construction**: this crate does not depend on the caller, so it
 //! cannot walk the registry's tree and consumes instead the flattened `capability_blocks` payload
@@ -12,10 +13,13 @@
 //! nothing. One defect of that kind has already been found here by hand: the platform delete
 //! matched `'platform'` while the nodes are created `"Platform"`, so it deleted nothing.
 //!
-//! So this test states the contract in two halves, and the second half is the one the first
-//! cannot cover: after re-bootstrapping with the blocks **removed**, nothing is left behind. A
-//! stale capability is worse than a missing one, because a reader that trusts it is confidently
-//! wrong.
+//! The contract has two halves, and they are about the two doors:
+//!
+//! - **`BootstrapPlatforms` imports.** An entry the graph already holds is the record, so a second
+//!   bootstrap leaves it alone — nothing is rewritten, nothing is deleted.
+//! - **`UpsertPlatform` replaces one entry.** Its own nodes go first, so a pin, a part or an edge it
+//!   no longer declares cannot survive it. A stale capability is worse than a missing one, because a
+//!   reader that trusts it is confidently wrong.
 //!
 //! The payload is synthetic and deliberately small — the real registry is verified by its owner
 //! (its parse/validate tests). What is under test here is the *handler*: node
@@ -515,8 +519,12 @@ async fn bootstrap_seeds_device_nodes_with_roles() {
     );
 }
 
+/// **A bootstrap is an import, not a mirror.** The graph is the catalogue now: an entry it already
+/// holds is the record, so a second bootstrap of the same id — even with different content — leaves
+/// it exactly as it is. The delete-everything seed this replaces made the file the master and threw
+/// away every graph-side edit on the next start.
 #[tokio::test]
-async fn re_bootstrap_without_blocks_leaves_nothing_behind() {
+async fn a_bootstrap_leaves_an_entry_the_graph_already_holds_alone() {
     let tx = spawn_graph().await;
     bootstrap(&tx, registry()).await;
 
@@ -525,42 +533,104 @@ async fn re_bootstrap_without_blocks_leaves_nothing_behind() {
         "the first bootstrap must seed something, or this test proves nothing"
     );
 
-    // The registry no longer declares capabilities — a board whose blocks were removed. The
-    // platform node is still seeded, so that node surviving is the rest of the handler still
-    // working, in the same run where the capabilities must not survive.
+    // A second import of the same board, with its blocks removed and a new label: neither touches
+    // what the graph holds.
+    let bare = json!({
+        "id": "waveshare-esp32-p4-nano",
+        "name": "A later fixture",
+        "properties": { "family": "esp32s3" },
+    });
+    bootstrap(&tx, vec![bare]).await;
+
+    let platforms = nodes_of_type(&tx, "Platform").await;
+    let board = platforms
+        .iter()
+        .find(|p| p.id == "waveshare-esp32-p4-nano")
+        .expect("the board is still in the graph");
+    assert_eq!(
+        board.properties.get("family"),
+        Some(&json!("esp32")),
+        "the held entry's facts were overwritten by a later fixture: {:?}",
+        board.properties
+    );
+    assert_eq!(
+        sorted_ids(&platforms),
+        vec!["esp32c5", "esp32p4", "waveshare-esp32-p4-nano"],
+        "and nothing was added or removed"
+    );
+    assert_eq!(
+        nodes_of_type(&tx, "Pin").await.len(),
+        1,
+        "the held entry keeps its wiring"
+    );
+    let board_edges = edges_of(&tx, "waveshare-esp32-p4-nano").await;
+    assert!(
+        has_pair(&board_edges, "waveshare-esp32-p4-nano", "media.display"),
+        "the held entry keeps its edges: {:?}",
+        pairs(&board_edges)
+    );
+}
+
+/// **`UpsertPlatform` is the single-entry replace**: the entry's own nodes go first, so what the
+/// entry no longer declares cannot survive it. Capability nodes stay — a capability is identity only
+/// and shared by every entry that declares it, so removing one would take a live entry's edges too.
+#[tokio::test]
+async fn an_upsert_replaces_one_entry_and_leaves_the_rest() {
+    let tx = spawn_graph().await;
+    bootstrap(&tx, registry()).await;
+
     let bare = json!({
         "id": "waveshare-esp32-p4-nano",
         "name": "Waveshare ESP32-P4-Nano",
         "properties": {},
     });
-    bootstrap(&tx, vec![bare]).await;
+    let (t, r) = oneshot::channel();
+    tx.send(MemoryGraphMessage::UpsertPlatform {
+        platform: bare,
+        reply_to: t,
+    })
+    .await
+    .expect("send upsert");
+    r.await.expect("upsert reply").expect("upsert ok");
 
+    let board = "waveshare-esp32-p4-nano";
+    let board_edges = edges_of(&tx, board).await;
     assert!(
-        nodes_of_type(&tx, "Capability").await.is_empty(),
-        "capability nodes must not survive a bootstrap that declares none"
+        board_edges.is_empty(),
+        "a rewrite leaves no edge the entry no longer declares: {:?}",
+        pairs(&board_edges)
+    );
+    // Its board-scoped nodes are gone with it; no other entry owns one.
+    assert!(
+        nodes_of_type(&tx, "Pin")
+            .await
+            .iter()
+            .all(|n| !n.id.starts_with(&format!("{board}/pins/"))),
+        "a pin the entry no longer declares must not survive"
     );
     assert!(
-        nodes_of_type(&tx, "Pin").await.is_empty(),
-        "pin nodes must not survive a bootstrap that declares no wiring"
+        nodes_of_type(&tx, "Device")
+            .await
+            .iter()
+            .all(|n| !n.id.starts_with(&format!("{board}/devices/"))),
+        "a part the entry no longer declares must not survive"
     );
-    assert!(
-        nodes_of_type(&tx, "Device").await.is_empty(),
-        "device nodes must not survive a bootstrap that declares no parts"
-    );
+
+    // The rest of the catalogue is untouched, capability nodes included.
     assert_eq!(
         sorted_ids(&nodes_of_type(&tx, "Platform").await),
-        vec!["waveshare-esp32-p4-nano"],
-        "the platform was re-seeded, and the chips now absent were not"
+        vec!["esp32c5", "esp32p4", board],
+        "an upsert replaces one entry, never the catalogue"
     );
-
-    // Every edge died with its endpoint: `realizes` and `carries` with the removed chips and
-    // capabilities, a `via` edge with the capability it left. A survivor here would be a dangling
-    // truth — the exact failure this half of the test exists for.
-    let survivors = edges_of(&tx, "waveshare-esp32-p4-nano").await;
+    let chip_edges = edges_of(&tx, "esp32p4").await;
     assert!(
-        survivors.is_empty(),
-        "no edge may outlive the nodes it connects: {:?}",
-        pairs(&survivors)
+        has_pair(&chip_edges, "esp32p4", "compute.ml"),
+        "another entry's edges must survive: {:?}",
+        pairs(&chip_edges)
+    );
+    assert!(
+        !nodes_of_type(&tx, "Capability").await.is_empty(),
+        "capability nodes are shared and are never removed by a rewrite"
     );
 }
 
