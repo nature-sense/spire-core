@@ -7,9 +7,9 @@
 //! Two rules, and they are the whole discipline:
 //!   * **Strict on structure** — a capability whose fields do not match the grammar is refused.
 //!   * **Open on vocabulary** — a new name under a category is legal, *because* it is one line in
-//!     `capabilities.yaml`. It is still refused from a board entry, so a typo cannot become a
-//!     silent absence: the difference between *new* and *misspelled* is that someone added the former
-//!     to this file.
+//!     the overlay. It is still refused from a board entry, so a typo cannot become a silent
+//!     absence: the difference between *new* and *misspelled* is that someone added the former to
+//!     this vocabulary.
 //!
 //! The vocabulary **ships embedded**, and an overlay may be **installed** over it while the app is
 //! running — see [`install`]. Embedded is the floor: a file a person writes can add a name, an
@@ -123,10 +123,20 @@ pub fn merged(vocabulary: &Value, additions: &Value) -> Result<Value, Vec<String
 ///
 /// `additions` is the yaml document a person wrote — the same file, the same shorthand. An empty
 /// document installs **nothing**, which is also how the embedded grammar is restored: the overlay is
-/// a file that may be deleted, so "gone" has to mean "gone" rather than "last time's names".
+/// a document that may be absent, so "gone" has to mean "gone" rather than "last time's names".
 pub fn install(additions: &str) -> Result<(), Vec<String>> {
     let additions: Value =
         serde_yaml::from_str(additions).map_err(|err| vec![format!("(not a document: {err})")])?;
+    install_value(additions)
+}
+
+/// [`install`] for an overlay that is **already a tree** rather than text.
+///
+/// The graph's add path (`capabilities/add` in `spire-esp32`) holds a person's additions as a JSON
+/// value on a graph node, not as YAML on disk, so it has no text to hand this module. Everything
+/// else — the merge rule, the all-or-nothing refusal, the empty document restoring the embedded
+/// grammar — is [`install`]'s, because this *is* [`install`] with the parse lifted out of it.
+pub fn install_value(additions: Value) -> Result<(), Vec<String>> {
     let tree = merged(embedded(), &additions)?;
     let installed = if additions.is_null() {
         None
@@ -137,6 +147,53 @@ pub fn install(additions: &str) -> Result<(), Vec<String>> {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = installed;
     Ok(())
+}
+
+/// What [`install_value`] would do, **without doing it**: the refusal check for a caller that has to
+/// persist a document before putting it in force.
+///
+/// The graph's add path writes the accumulated overlay to its node and then installs it; checking
+/// first is what keeps a refused document out of the graph rather than leaving a node the next
+/// startup would refuse and drop.
+pub fn check_value(additions: &Value) -> Result<(), Vec<String>> {
+    merged(embedded(), additions).map(|_| ())
+}
+
+/// One additions document with another **folded into it** — the graph's accumulator, so that N calls
+/// to `capabilities/add` are one overlay document rather than N layers over the grammar.
+///
+/// Right-biased and structure-preserving: a name or property only the new document states is added,
+/// one both state is folded (`{a: …}` into `{a: …}`), and a leaf the new document restates replaces
+/// the old one. **No rule is enforced here** — the fold is arithmetic, not judgement. What a person
+/// may add is decided by [`merged`] against the embedded grammar, which runs on the accumulated
+/// document; so a fold that produced a retype or an invented property is refused by that call and
+/// nothing is installed.
+///
+/// `null` on either side is the identity: no additions.
+pub fn accumulated(overlay: &Value, additions: &Value) -> Value {
+    fn fold(base: &Value, top: &Value) -> Value {
+        match (base, top) {
+            (Value::Object(base), Value::Object(top)) => {
+                let mut out = base.clone();
+                for (key, value) in top {
+                    let folded = match out.get(key) {
+                        Some(existing) => fold(existing, value),
+                        None => value.clone(),
+                    };
+                    out.insert(key.clone(), folded);
+                }
+                Value::Object(out)
+            }
+            _ => top.clone(),
+        }
+    }
+    if additions.is_null() {
+        return overlay.clone();
+    }
+    if overlay.is_null() {
+        return additions.clone();
+    }
+    fold(overlay, additions)
 }
 
 /// A level of **names** — a category's capabilities, or the capabilities under a grouping — merged
@@ -863,7 +920,7 @@ fn render_structure(value: &Value) -> String {
 ///
 /// A device's `role:`/`roles:` are capability paths, so an unknown one is refused exactly as an
 /// unknown capability is: a part that claims a thing the vocabulary never named is a **misspelling**,
-/// not a new thing, until the name is added to `capabilities.yaml`. Reported **per role**, so a
+/// not a new thing, until the name is added to the vocabulary's overlay. Reported **per role**, so a
 /// multi-role device with one bad name says which one.
 pub fn unknown_device_roles(tree: &Value) -> Vec<String> {
     let Some(map) = tree.as_object() else {
@@ -1398,7 +1455,7 @@ pub fn seeder_input(blocks: &Value) -> Value {
         if !refused.is_empty() {
             tracing::warn!(
                 refused = ?refused,
-                "device roles not in the vocabulary - refused; add them to capabilities.yaml if they are real"
+                "device roles not in the vocabulary - refused; add them to the vocabulary if they are real"
             );
         }
         if !placed.is_empty() {
@@ -1422,7 +1479,7 @@ pub fn seeder_input(blocks: &Value) -> Value {
         names.retain(|name| !refused.contains(name));
         tracing::warn!(
             refused = ?refused,
-            "capabilities not in the vocabulary - refused; add them to capabilities.yaml if they are real"
+            "capabilities not in the vocabulary - refused; add them to the vocabulary if they are real"
         );
     }
     if !names.is_empty() {
@@ -1884,5 +1941,50 @@ mod overlay_tests {
         let refusals = merged(&grammar(), &regrouped)
             .expect_err("usb is a capability with fields, not a grouping");
         assert!(refusals[0].contains("io.usb"), "{refusals:?}");
+    }
+
+    /// The accumulator behind the graph's add path: N calls fold into **one** additions document,
+    /// and the fold loses nothing a previous call added. A `null` on either side is the identity, so
+    /// the first add and the absent overlay are the same arithmetic.
+    #[test]
+    fn accumulated_additions_fold_into_one_document() {
+        let first = serde_json::json!({
+            "categories": { "sensing": { "pressure": { "unit": "enum[kpa, hpa]" } } }
+        });
+        let second = serde_json::json!({
+            "categories": {
+                "sensing": { "light": {} },
+                "power": { "battery": { "charger": "bool" } }
+            }
+        });
+        let folded = accumulated(&first, &second);
+        // A name only the second call states, under a category both calls name.
+        assert_eq!(folded["categories"]["sensing"]["light"], serde_json::json!({}));
+        // A name only the first call states survives the second.
+        assert_eq!(
+            folded["categories"]["sensing"]["pressure"]["unit"],
+            "enum[kpa, hpa]"
+        );
+        // A whole category the second call adds travels too.
+        assert_eq!(
+            folded["categories"]["power"]["battery"]["charger"],
+            "bool"
+        );
+        // Folding the same document again changes nothing — one additions document, not N layers.
+        assert_eq!(accumulated(&folded, &first), folded);
+
+        // `null` is no additions, on either side.
+        assert_eq!(accumulated(&serde_json::Value::Null, &first), first);
+        assert_eq!(accumulated(&first, &serde_json::Value::Null), first);
+
+        // The fold is arithmetic, not judgement: a retype survives the fold and is refused by the
+        // merge against the grammar, so nothing is installed.
+        let retyped = serde_json::json!({ "categories": { "io": { "usb": { "ports": "str" } } } });
+        let base = serde_json::json!({ "categories": { "io": { "usb": { "ports": "int" } } } });
+        assert_eq!(
+            accumulated(&base, &retyped)["categories"]["io"]["usb"]["ports"],
+            "str"
+        );
+        assert!(merged(&grammar(), &accumulated(&base, &retyped)).is_err());
     }
 }
